@@ -554,6 +554,9 @@ class MainWindow(QMainWindow):
     def _on_generate(self) -> None:
         if self._worker is not None and self._worker.isRunning():
             return  # Already running
+        if self._worker is not None:
+            # Reap the previous worker before replacing the reference.
+            self._worker.wait(2000)
 
         if self._current_program is None:
             QMessageBox.warning(self, "No Program", "Please select an FPGA program first.")
@@ -690,7 +693,11 @@ class MainWindow(QMainWindow):
     @pyqtSlot(object)
     def _on_simulation_finished(self, result: PipelineResult) -> None:
         self._set_running(False)
-        self._worker = None
+        # Keep the worker object alive until the QThread has actually exited.
+        # ``finished`` is emitted from inside run(), so dropping the last
+        # reference here deletes a still-running QThread and aborts the app.
+        if self._worker is not None:
+            self._worker.wait(2000)
 
         if result.success:
             assert result.input_image  is not None
