@@ -3,10 +3,13 @@
 #
 # Ripper Program Configuration
 
+[firmware]
+embedded = false
+
 [program]
 program_id = "com.newbloom.ripper"
 program_name = "Ripper"
-program_version = "2.0.0"
+program_version = "3.0.0"
 abi_version = ">=1.0,<2.0"
 author = "Todd Kleppinger"
 license = "GPL-3.0"
