@@ -23,7 +23,7 @@ name_label = "Stability"
 control_mode = "linear"
 display_min_value = 0
 display_max_value = 100
-initial_value = 640
+initial_value = 700
 display_float_digits = 0
 suffix_label = "%"
 
@@ -33,7 +33,7 @@ name_label = "Tear"
 control_mode = "linear"
 display_min_value = 0
 display_max_value = 100
-initial_value = 300
+initial_value = 450
 display_float_digits = 0
 suffix_label = "%"
 
@@ -43,7 +43,7 @@ name_label = "Strobe"
 control_mode = "linear"
 display_min_value = 0
 display_max_value = 100
-initial_value = 150
+initial_value = 200
 display_float_digits = 0
 suffix_label = "%"
 
