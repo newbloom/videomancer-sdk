@@ -132,44 +132,40 @@ rotary_potentiometer_4 = 0
 name = "TMDS Snow"
 rotary_potentiometer_1 = 800
 rotary_potentiometer_2 = 100
-rotary_potentiometer_3 = 900
+rotary_potentiometer_3 = 200
 rotary_potentiometer_4 = 0
 
 [[preset]]
 name = "Lane Swap"
 rotary_potentiometer_1 = 750
-rotary_potentiometer_2 = 150
-rotary_potentiometer_3 = 650
+rotary_potentiometer_2 = 0
+rotary_potentiometer_3 = 968
 rotary_potentiometer_4 = 0
-rotary_potentiometer_5 = 300
+
+[[preset]]
+name = "Negative"
+rotary_potentiometer_1 = 700
+rotary_potentiometer_2 = 0
+rotary_potentiometer_3 = 456
+rotary_potentiometer_4 = 0
+
+[[preset]]
+name = "Posterize"
+rotary_potentiometer_1 = 700
+rotary_potentiometer_2 = 0
+rotary_potentiometer_3 = 712
+rotary_potentiometer_4 = 0
 
 [[preset]]
 name = "Macroblock"
 rotary_potentiometer_1 = 700
-rotary_potentiometer_2 = 100
+rotary_potentiometer_2 = 0
 rotary_potentiometer_3 = 0
-rotary_potentiometer_4 = 850
+rotary_potentiometer_4 = 200
 
 [[preset]]
 name = "Frame Freeze"
 rotary_potentiometer_1 = 650
 rotary_potentiometer_2 = 0
 rotary_potentiometer_3 = 0
-rotary_potentiometer_4 = 950
-toggle_switch_10 = 1
-
-[[preset]]
-name = "Chroma Fringe"
-rotary_potentiometer_1 = 600
-rotary_potentiometer_2 = 250
-rotary_potentiometer_3 = 350
-rotary_potentiometer_4 = 0
-rotary_potentiometer_5 = 500
-toggle_switch_9 = 1
-
-[[preset]]
-name = "Data Rot"
-rotary_potentiometer_1 = 550
-rotary_potentiometer_2 = 100
-rotary_potentiometer_3 = 450
-rotary_potentiometer_4 = 250
+rotary_potentiometer_4 = 456

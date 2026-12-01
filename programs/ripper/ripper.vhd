@@ -31,10 +31,10 @@
 --   gate switches whole 16-pixel cells between live and bent video, which
 --   reads as digital dropouts rather than a smooth ghost.  A 32 x 32 tile
 --   map shifts, freezes or recolours 32 px x 32 line macroblocks.  Data
---   bursts corrupt individual channels (bit noise, inversion, posterize,
---   lane swap) to mimic broken TMDS lanes.  Freeze bursts hold the store and
---   slide the frozen window, like a frame-sync freeze on an analog mixer.
---   Roll bursts add a moving horizontal offset.
+--   modes are stepped across the knob: fine snow, whole-cell inversion,
+--   hard posterize, or coherent lane swap.  Freeze mode outputs a coarse
+--   frame snapshot instead of the live path, like a frame-sync freeze on an
+--   analog mixer.  Roll bursts add a moving horizontal offset.
 --
 --   Stability sets burst rate and depth.  Each control scales by Stability,
 --   so at Stability = 0 there are no bursts and the wet path equals the live
@@ -43,6 +43,7 @@
 -- Resources:
 --   5 EBR  (512x10 Y store, 512x20 UV store, read/write ports)
 --   1 EBR  (256x8 tile map)
+--   2 EBR  (256x30 frame snapshot)
 --   2x lfsr16 (pixel-rate + line-rate)
 --   3x interpolator_u (dry/wet mix)
 --
@@ -63,8 +64,8 @@
 -- Parameters:
 --   Pot 1  (registers_in(0))  : Stability  -- burst rate + depth
 --   Pot 2  (registers_in(1))  : Tear       -- segment jitter + large jumps
---   Pot 3  (registers_in(2))  : Data       -- channel / bit corruption
---   Pot 4  (registers_in(3))  : Blocks     -- tile / line freeze density
+--   Pot 3  (registers_in(2))  : Data       -- noise/invert/posterize/lane
+--   Pot 4  (registers_in(3))  : Blocks     -- shift/freeze/recolour/mixed
 --   Pot 5  (registers_in(4))  : Color      -- 8-step chroma rotation
 --   Pot 6  (registers_in(5))  : Key        -- soft luma key threshold
 --   Tog 7  (registers_in(6)(0)) : Freeze   -- stop writing the store
@@ -130,6 +131,7 @@ architecture ripper of program_top is
     -- ========================================================================
     signal s_lfsr_fast   : std_logic_vector(15 downto 0);
     signal s_lfsr_line   : std_logic_vector(15 downto 0);
+    signal s_lfsr_noise  : std_logic_vector(15 downto 0);
     signal s_hsync_fall  : std_logic := '0';
     signal s_vsync_fall  : std_logic := '0';
 
@@ -183,7 +185,6 @@ architecture ripper of program_top is
     signal s_fine_off   : signed(5 downto 0) := (others => '0');
     signal s_prism_off  : unsigned(C_BUF_DEPTH - 1 downto 0) := (others => '0');
     signal s_roll_en    : std_logic := '0';
-    signal s_freeze_evt : std_logic := '0';
 
     -- Hold: s_hold_mask accumulates one random bit per line; it is latched
     -- into s_frame_hold at vsync so blocks/lines stay held for a whole frame.
@@ -218,14 +219,39 @@ architecture ripper of program_top is
 
     -- ========================================================================
     -- Channel / data-line corruption
+    --   Data knob mode = bits 9:8, density = bits 7:0:
+    --   00 noise / 01 invert lines / 10 posterize / 11 lane swap
     -- ========================================================================
-    signal s_data_hit  : std_logic := '0';
-    signal s_data_mode : unsigned(1 downto 0) := (others => '0');
-    signal s_data_seed : unsigned(9 downto 0) := (others => '0');
-    signal s_ch_en     : std_logic_vector(2 downto 0) := (others => '0');
+    signal s_inv_row    : std_logic_vector(3 downto 0) := (others => '0');
+    signal s_lane_row   : std_logic_vector(3 downto 0) := (others => '0');
+    signal s_lane_modes : std_logic_vector(7 downto 0) := (others => '0');
+    signal s_noise_hit : std_logic := '0';
+    signal s_noise_y, s_noise_u, s_noise_v : unsigned(9 downto 0) := (others => '0');
+    signal s_post_hit  : std_logic := '0';
+    signal s_post_bits : unsigned(1 downto 0) := (others => '0');
     signal s_corr_y : std_logic_vector(9 downto 0) := (others => '0');
     signal s_corr_u : std_logic_vector(9 downto 0) := (others => '0');
     signal s_corr_v : std_logic_vector(9 downto 0) := (others => '0');
+
+    -- ========================================================================
+    -- Frame snapshot for freeze bursts (16 x 16 coarse cells, 30 bit)
+    -- ========================================================================
+    constant C_SNAP_INIT : std_logic_vector(29 downto 0) :=
+        std_logic_vector(to_unsigned(64, 10))
+        & std_logic_vector(to_unsigned(512, 10))
+        & std_logic_vector(to_unsigned(512, 10));
+    type t_snap_ram is array (0 to 255) of std_logic_vector(29 downto 0);
+    signal snap_ram     : t_snap_ram := (others => C_SNAP_INIT);
+    signal s_snap_color : std_logic_vector(29 downto 0) := C_SNAP_INIT;
+    signal s_s1_y, s_s1_u, s_s1_v : unsigned(9 downto 0) := (others => '0');
+    signal s_s2_y, s_s2_u, s_s2_v : unsigned(9 downto 0) := (others => '0');
+    signal s_s3_y, s_s3_u, s_s3_v : unsigned(9 downto 0) := (others => '0');
+    signal s_snap_ready : std_logic := '0';
+    signal s_snap_we    : std_logic := '0';
+    signal s_snap_waddr : unsigned(7 downto 0) := (others => '0');
+    signal s_snap_wdata : std_logic_vector(29 downto 0) := (others => '0');
+    signal s_vsync_cnt  : unsigned(2 downto 0) := (others => '0');
+    signal s_freeze_disp: std_logic := '0';
 
     -- ========================================================================
     -- Chroma rotation (8 discrete hue steps, no multipliers)
@@ -360,8 +386,12 @@ begin
     begin
         if rising_edge(clk) then
             s_tear_eff     <= scale_eff(s_tear, s_stability);
-            s_data_eff     <= scale_eff(s_data, s_stability);
-            s_blocks_eff   <= scale_eff(s_blocks, s_stability);
+            -- Density is the low 8 bits of the knob, x4 for full range; the
+            -- top 2 bits select the operator/mode.
+            s_data_eff     <= scale_eff(
+                shift_left(resize(s_data(7 downto 0), 10), 2), s_stability);
+            s_blocks_eff   <= scale_eff(
+                shift_left(resize(s_blocks(7 downto 0), 10), 2), s_stability);
         end if;
     end process;
 
@@ -414,11 +444,30 @@ begin
                 s_roll_en <= '0';
             end if;
 
-            if s_burst_len /= 0 and s_burst_type = "10"
-               and s_blocks_eff /= 0 then
-                s_freeze_evt <= '1';
+        end if;
+    end process;
+
+    -- Freeze display: while a burst runs in Blocks freeze mode, output the
+    -- coarse frame snapshot instead of the live/bent path.  Nothing is shown
+    -- until one full frame has been captured, so the first freeze never
+    -- flashes the power-on black store.
+    p_freeze : process(clk)
+    begin
+        if rising_edge(clk) then
+            if s_vsync_fall = '1' then
+                if s_vsync_cnt /= 7 then
+                    s_vsync_cnt <= s_vsync_cnt + 1;
+                end if;
+                if s_vsync_cnt >= 3 then
+                    s_snap_ready <= '1';
+                end if;
+            end if;
+
+            if s_burst_active = '1' and s_snap_ready = '1'
+               and s_blocks(9 downto 8) = "01" and s_blocks_eff /= 0 then
+                s_freeze_disp <= '1';
             else
-                s_freeze_evt <= '0';
+                s_freeze_disp <= '0';
             end if;
         end if;
     end process;
@@ -435,6 +484,10 @@ begin
                  enable => s_hsync_fall and (not s_freeze),
                  seed => x"1234", load => '0',
                  q => s_lfsr_line);
+
+    lfsr_noise_inst : entity work.lfsr16
+        port map(clk => clk, enable => '1', seed => x"5EED", load => '0',
+                 q => s_lfsr_noise);
 
     -- Prism drag: chroma read trails luma by a fixed amount plus Tear depth.
     s_prism_off <= to_unsigned(16, C_BUF_DEPTH)
@@ -509,10 +562,18 @@ begin
                 s_fill_cnt <= (others => '0');
             elsif s_filling = '1' then
                 if unsigned(s_lfsr_fast(9 downto 0)) < s_blocks_eff then
-                    v_mode := s_lfsr_fast(11 downto 10);
-                    if v_mode = "00" then
-                        v_mode := "01";      -- no empty cells on a hit
-                    end if;
+                    -- Blocks knob mode: 00 shift / 01 freeze / 10 recolour
+                    -- / 11 mixed.
+                    case s_blocks(9 downto 8) is
+                        when "00" => v_mode := "01";
+                        when "01" => v_mode := "10";
+                        when "10" => v_mode := "11";
+                        when others =>
+                            v_mode := s_lfsr_fast(11 downto 10);
+                            if v_mode = "00" then
+                                v_mode := "01";
+                            end if;
+                    end case;
                     v_data := v_mode & s_lfsr_fast(5 downto 1)
                               & s_lfsr_fast(0);
                 else
@@ -657,8 +718,7 @@ begin
                 s_wr_u <= s_u0;
                 s_wr_v <= s_v0;
             end if;
-            s_wr_en   <= s_avid0 and (not s_freeze) and (not s_freeze_evt)
-                         and (not v_held);
+            s_wr_en   <= s_avid0 and (not s_freeze) and (not v_held);
 
             -- Read side
             v_seg := s_seg0_off;
@@ -671,13 +731,7 @@ begin
                 v_roll := resize(s_roll_off, 11);
             end if;
 
-            if s_freeze_evt = '1' then
-                -- Frame-sync freeze: hold the store content and slide the
-                -- frozen window instead of dropping to black.
-                v_addr := resize(signed('0' & s_x0), 13)
-                          + resize(s_roll_off, 13);
-                v_rd := unsigned(v_addr(C_BUF_DEPTH - 1 downto 0));
-            elsif v_held = '1' then
+            if v_held = '1' then
                 v_rd := s_x0;               -- frozen: read in place
             else
                 v_addr := resize(signed('0' & s_x0), 13)
@@ -692,7 +746,7 @@ begin
             end if;
             s_rd_addr <= v_rd;
 
-            if s_prism = '1' and v_held = '0' and s_freeze_evt = '0' then
+            if s_prism = '1' and v_held = '0' then
                 s_uv_rd_addr <= v_rd - s_prism_off;
             else
                 s_uv_rd_addr <= v_rd;
@@ -734,9 +788,70 @@ begin
     end process;
 
     -- ========================================================================
+    -- Frame snapshot: one sample per 32x32 cell, captured while not frozen.
+    -- ========================================================================
+    p_snap_sample : process(clk)
+        variable v_sy, v_su, v_sv : unsigned(11 downto 0);
+    begin
+        if rising_edge(clk) then
+            s_snap_we <= '0';
+            if s_avid0 = '1' and s_freeze_disp = '0' then
+                -- Four horizontal samples per cell, averaged, so thin black
+                -- grid lines or edges cannot turn a whole cell black.
+                case s_x0(4 downto 0) is
+                    when "00100" =>
+                        s_s1_y <= unsigned(s_y0);
+                        s_s1_u <= unsigned(s_u0);
+                        s_s1_v <= unsigned(s_v0);
+                    when "01100" =>
+                        s_s2_y <= unsigned(s_y0);
+                        s_s2_u <= unsigned(s_u0);
+                        s_s2_v <= unsigned(s_v0);
+                    when "10100" =>
+                        s_s3_y <= unsigned(s_y0);
+                        s_s3_u <= unsigned(s_u0);
+                        s_s3_v <= unsigned(s_v0);
+                    when "11100" =>
+                        v_sy := resize(s_s1_y, 12) + resize(s_s2_y, 12)
+                                + resize(s_s3_y, 12) + resize(unsigned(s_y0), 12);
+                        v_su := resize(s_s1_u, 12) + resize(s_s2_u, 12)
+                                + resize(s_s3_u, 12) + resize(unsigned(s_u0), 12);
+                        v_sv := resize(s_s1_v, 12) + resize(s_s2_v, 12)
+                                + resize(s_s3_v, 12) + resize(unsigned(s_v0), 12);
+                        s_snap_we    <= '1';
+                        s_snap_waddr <= s_line_cnt(8 downto 5) & s_x0(8 downto 5);
+                        s_snap_wdata <= std_logic_vector(v_sy(11 downto 2))
+                                        & std_logic_vector(v_su(11 downto 2))
+                                        & std_logic_vector(v_sv(11 downto 2));
+                    when others =>
+                        null;
+                end case;
+            end if;
+        end if;
+    end process;
+
+    p_snap_ram_write : process(clk)
+    begin
+        if rising_edge(clk) then
+            if s_snap_we = '1' then
+                snap_ram(to_integer(s_snap_waddr)) <= s_snap_wdata;
+            end if;
+        end if;
+    end process;
+
+    p_snap_read : process(clk)
+    begin
+        if rising_edge(clk) then
+            s_snap_color <= snap_ram(
+                to_integer(s_line_cnt(8 downto 5) & s_x0(8 downto 5)));
+        end if;
+    end process;
+
+    -- ========================================================================
     -- Spatial live/bent gate (1 clock).  Whole 16-pixel cells switch to the
     -- bent store, so mixing reads as digital dropout blocks, not a smooth
     -- ghost.  Outside a glitch burst the cell gate is closed: clean picture.
+    -- In freeze mode the coarse frame snapshot replaces the normal path.
     -- ========================================================================
     p_gate : process(clk)
     begin
@@ -744,7 +859,7 @@ begin
             if s_x0(3 downto 0) = "0000" then
                 if s_burst_active = '1'
                    and (s_tear_eff /= 0 or s_roll_en = '1'
-                        or s_freeze_evt = '1' or s_blocks_eff /= 0)
+                        or s_blocks_eff /= 0)
                    and unsigned(s_lfsr_fast(9 downto 0)) < s_stability then
                     s_bend_sel <= '1';
                 else
@@ -752,7 +867,11 @@ begin
                 end if;
             end if;
 
-            if s_bend_sel = '1' then
+            if s_freeze_disp = '1' then
+                s_gate_y <= unsigned(s_snap_color(29 downto 20));
+                s_gate_u <= unsigned(s_snap_color(19 downto 10));
+                s_gate_v <= unsigned(s_snap_color(9 downto 0));
+            elsif s_bend_sel = '1' then
                 s_gate_y <= unsigned(s_mem_y);
                 s_gate_u <= unsigned(s_mem_uv(19 downto 10));
                 s_gate_v <= unsigned(s_mem_uv(9 downto 0));
@@ -767,15 +886,17 @@ begin
     end process;
 
     -- ========================================================================
-    -- Data-line corruption.  Every 16 pixels a block may be hit by a random
-    -- operator on individual channels, mimicking corrupted TMDS lanes:
-    -- bit noise, channel inversion, posterize, channel swap.
+    -- Data-line corruption.
+    --   Mode 00: fine 2-pixel snow.
+    --   Mode 01: whole-line channel inversion.
+    --   Mode 10: 16-pixel posterize blocks.
+    --   Mode 11: whole-line lane swap.
     -- ========================================================================
     p_data_ctl : process(clk)
         variable v_amt : unsigned(9 downto 0);
     begin
         if rising_edge(clk) then
-            -- Data bursts boost the amount, but only if Data is up.
+            -- Data bursts boost the density, but only if Data is up.
             if s_burst_active = '1' and s_burst_type = "01"
                and s_data_eff /= 0 then
                 if s_data_eff > s_burst_int then
@@ -787,16 +908,61 @@ begin
                 v_amt := s_data_eff;
             end if;
 
-            if s_x0(3 downto 0) = "0000" then
-                if s_burst_active = '1' and
-                   unsigned(s_lfsr_fast(9 downto 0)) < v_amt then
-                    s_data_hit <= '1';
+            -- Inversion / lane cells: four 128-pixel columns, re-decided at
+            -- the start of every 16-line band.
+            if s_hsync_fall = '1' and s_line_cnt(3 downto 0) = "0000" then
+                if s_burst_active = '1' and s_data(9 downto 8) = "01" then
+                    s_inv_row(0) <= '1' when unsigned(s_lfsr_fast(9 downto 0))
+                                    < v_amt else '0';
+                    s_inv_row(1) <= '1' when unsigned(s_lfsr_fast(13 downto 4))
+                                    < v_amt else '0';
+                    s_inv_row(2) <= '1' when unsigned(s_lfsr_fast(15 downto 6))
+                                    < v_amt else '0';
+                    s_inv_row(3) <= '1' when
+                        (unsigned(s_lfsr_fast(9 downto 0))
+                         xor unsigned(s_lfsr_fast(15 downto 6))) < v_amt else '0';
                 else
-                    s_data_hit <= '0';
+                    s_inv_row <= "0000";
                 end if;
-                s_data_mode <= unsigned(s_lfsr_fast(11 downto 10));
-                s_data_seed <= unsigned(s_lfsr_fast(9 downto 0));
-                s_ch_en     <= s_lfsr_fast(14 downto 12);
+
+                if s_burst_active = '1' and s_data(9 downto 8) = "11" then
+                    s_lane_row(0) <= '1' when unsigned(s_lfsr_fast(9 downto 0))
+                                     < v_amt else '0';
+                    s_lane_row(1) <= '1' when unsigned(s_lfsr_fast(13 downto 4))
+                                     < v_amt else '0';
+                    s_lane_row(2) <= '1' when unsigned(s_lfsr_fast(15 downto 6))
+                                     < v_amt else '0';
+                    s_lane_row(3) <= '1' when
+                        (unsigned(s_lfsr_fast(9 downto 0))
+                         xor unsigned(s_lfsr_fast(15 downto 6))) < v_amt else '0';
+                    s_lane_modes <= s_lfsr_fast(7 downto 0);
+                else
+                    s_lane_row <= "0000";
+                end if;
+            end if;
+
+            -- Fine snow: a new decision every 2 pixels.
+            if s_x0(0) = '0' then
+                if s_burst_active = '1' and s_data(9 downto 8) = "00"
+                   and unsigned(s_lfsr_fast(9 downto 0)) < v_amt then
+                    s_noise_hit <= '1';
+                    s_noise_y   <= unsigned(s_lfsr_fast(9 downto 0));
+                    s_noise_u   <= unsigned(s_lfsr_noise(15 downto 6));
+                    s_noise_v   <= unsigned(s_lfsr_noise(9 downto 0));
+                else
+                    s_noise_hit <= '0';
+                end if;
+            end if;
+
+            -- Posterize: a new decision every 16 pixels.
+            if s_x0(3 downto 0) = "0000" then
+                if s_burst_active = '1' and s_data(9 downto 8) = "10"
+                   and unsigned(s_lfsr_fast(9 downto 0)) < v_amt then
+                    s_post_hit  <= '1';
+                    s_post_bits <= unsigned(s_lfsr_fast(1 downto 0));
+                else
+                    s_post_hit <= '0';
+                end if;
             end if;
         end if;
     end process;
@@ -804,46 +970,73 @@ begin
     p_data : process(clk)
         variable v_y, v_u, v_v : unsigned(9 downto 0);
         variable v_mask : unsigned(9 downto 0);
-        variable v_sh   : integer range 4 to 7;
+        variable v_sh   : integer range 6 to 7;
+        variable v_idx  : integer range 0 to 3;
+        variable v_lane : std_logic_vector(1 downto 0);
     begin
         if rising_edge(clk) then
             v_y := s_gate_y;
             v_u := s_gate_u;
             v_v := s_gate_v;
+            v_idx := to_integer(s_x0(8 downto 7));
 
-            if s_data_hit = '1' then
-                case s_data_mode is
+            if s_burst_active = '1' then
+                case s_data(9 downto 8) is
                     when "00" =>
-                        -- Bit noise
-                        if s_ch_en(0) = '1' then v_y := v_y xor s_data_seed; end if;
-                        if s_ch_en(1) = '1' then v_u := v_u xor s_data_seed; end if;
-                        if s_ch_en(2) = '1' then v_v := v_v xor s_data_seed; end if;
-                    when "01" =>
-                        -- Channel inversion
-                        if s_ch_en(0) = '1' then v_y := not v_y; end if;
-                        if s_ch_en(1) = '1' then v_u := not v_u; end if;
-                        if s_ch_en(2) = '1' then v_v := not v_v; end if;
-                    when "10" =>
-                        -- Posterize (4..7 bits kept)
-                        v_sh := 4 + to_integer(s_data_seed(1 downto 0));
-                        v_mask := not (shift_left(to_unsigned(1, 10), v_sh) - 1);
-                        if s_ch_en(0) = '1' then v_y := v_y and v_mask; end if;
-                        if s_ch_en(1) = '1' then v_u := v_u and v_mask; end if;
-                        if s_ch_en(2) = '1' then v_v := v_v and v_mask; end if;
-                    when others =>
-                        -- Lane swap
-                        if s_ch_en(0) = '1' then
-                            v_y := s_gate_u;
-                            v_u := s_gate_y;
+                        if s_noise_hit = '1' then
+                            v_y := s_noise_y;
+                            v_u := s_noise_u;
+                            v_v := s_noise_v;
                         end if;
-                        if s_ch_en(2) = '1' then
-                            v_v := s_gate_u;
+                    when "01" =>
+                        if s_inv_row(v_idx) = '1' then
+                            v_y := not v_y;
+                            v_u := not v_u;
+                            v_v := not v_v;
+                        end if;
+                    when "10" =>
+                        if s_post_hit = '1' then
+                            v_sh := 6 + to_integer(s_post_bits(1 downto 1));
+                            v_mask := not (shift_left(to_unsigned(1, 10), v_sh) - 1);
+                            v_y := v_y and v_mask;
+                            -- Chroma is crushed much harder and offset per
+                            -- block, so posterize reads as flat colour bands.
+                            v_mask := not (shift_left(to_unsigned(1, 10), 8) - 1);
+                            v_u := (v_u and v_mask)
+                                   xor shift_left(resize(s_post_bits, 10), 7);
+                            v_v := (v_v and v_mask)
+                                   xor shift_left(resize(s_post_bits, 10), 5);
+                        end if;
+                    when others =>
+                        if s_lane_row(v_idx) = '1' then
+                            case v_idx is
+                                when 0 => v_lane := s_lane_modes(1 downto 0);
+                                when 1 => v_lane := s_lane_modes(3 downto 2);
+                                when 2 => v_lane := s_lane_modes(5 downto 4);
+                                when others => v_lane := s_lane_modes(7 downto 6);
+                            end case;
+                            case v_lane is
+                                when "00" =>
+                                    v_y := s_gate_u;
+                                    v_u := s_gate_y;
+                                when "01" =>
+                                    v_u := s_gate_v;
+                                    v_v := s_gate_u;
+                                when "10" =>
+                                    v_y := s_gate_v;
+                                    v_v := s_gate_y;
+                                when others =>
+                                    v_y := s_gate_u;
+                                    v_u := s_gate_y;
+                                    v_v := not s_gate_v;
+                            end case;
                         end if;
                 end case;
             end if;
 
             -- Tile recolour cells: negative blocks or a luma/chroma swap.
-            if s_tile_g(7 downto 6) = "11" and s_burst_active = '1' then
+            if s_freeze_disp = '0' and s_tile_g(7 downto 6) = "11"
+               and s_burst_active = '1' then
                 if s_tile_g(0) = '0' then
                     v_y := not v_y;
                     v_u := not v_u;
