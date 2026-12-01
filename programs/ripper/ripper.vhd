@@ -29,11 +29,12 @@
 --   The engine is a 512-sample ring store per channel group (Y and packed
 --   UV), written with live pixels and re-read at a bent address.  A spatial
 --   gate switches whole 16-pixel cells between live and bent video, which
---   reads as digital dropouts rather than a smooth ghost.  Data bursts
---   corrupt individual channels (bit noise, inversion, posterize, lane swap)
---   to mimic broken TMDS lanes.  Freeze bursts hold the store and slide the
---   frozen window, like a frame-sync freeze on an analog mixer.  Roll bursts
---   add a moving horizontal offset.
+--   reads as digital dropouts rather than a smooth ghost.  A 32 x 32 tile
+--   map shifts, freezes or recolours 32 px x 32 line macroblocks.  Data
+--   bursts corrupt individual channels (bit noise, inversion, posterize,
+--   lane swap) to mimic broken TMDS lanes.  Freeze bursts hold the store and
+--   slide the frozen window, like a frame-sync freeze on an analog mixer.
+--   Roll bursts add a moving horizontal offset.
 --
 --   Stability sets burst rate and depth.  Each control scales by Stability,
 --   so at Stability = 0 there are no bursts and the wet path equals the live
@@ -41,6 +42,7 @@
 --
 -- Resources:
 --   5 EBR  (512x10 Y store, 512x20 UV store, read/write ports)
+--   1 EBR  (256x8 tile map)
 --   2x lfsr16 (pixel-rate + line-rate)
 --   3x interpolator_u (dry/wet mix)
 --
@@ -49,7 +51,7 @@
 --   1 clk  : address computation (write + bent read) + write data
 --   1 clk  : BRAM read latency
 --   1 clk  : spatial live/bent cell gate
---   1 clk  : channel / data corruption
+--   1 clk  : channel / data corruption + tile recolour
 --   1 clk  : chroma rotation (8 discrete hue steps)
 --   1 clk  : key alpha + aligned key data
 --   1 clk  : key composite
@@ -62,14 +64,14 @@
 --   Pot 1  (registers_in(0))  : Stability  -- burst rate + depth
 --   Pot 2  (registers_in(1))  : Tear       -- segment jitter + large jumps
 --   Pot 3  (registers_in(2))  : Data       -- channel / bit corruption
---   Pot 4  (registers_in(3))  : Blocks     -- frame-frozen blocks or lines
+--   Pot 4  (registers_in(3))  : Blocks     -- tile / line freeze density
 --   Pot 5  (registers_in(4))  : Color      -- 8-step chroma rotation
 --   Pot 6  (registers_in(5))  : Key        -- soft luma key threshold
 --   Tog 7  (registers_in(6)(0)) : Freeze   -- stop writing the store
 --   Tog 8  (registers_in(6)(1)) : Key BG   -- black / white
 --   Tog 9  (registers_in(6)(2)) : Prism    -- offset chroma read address
 --   Tog 10 (registers_in(6)(3)) : Memory   -- feed live / regenerate feedback
---   Tog 11 (registers_in(6)(4)) : Variation-- Hold mode: blocks / lines
+--   Tog 11 (registers_in(6)(4)) : Variation-- Blocks (tile cells) / Lines
 --   Fader  (registers_in(7))  : Mix        -- dry/wet crossfade
 --------------------------------------------------------------------------------
 library ieee;
@@ -187,6 +189,18 @@ architecture ripper of program_top is
     -- into s_frame_hold at vsync so blocks/lines stay held for a whole frame.
     signal s_hold_mask  : std_logic_vector(31 downto 0) := (others => '0');
     signal s_frame_hold : std_logic_vector(31 downto 0) := (others => '0');
+
+    -- ========================================================================
+    -- Tile map: 16 x 16 cells (32 px wide, 32 lines tall).  Each byte holds
+    -- mode[7:6], signed shift offset[5:1] and seed[0].  Regenerated during
+    -- vertical blanking, so macroblocks flicker from frame to frame.
+    -- ========================================================================
+    type t_tile_ram is array (0 to 255) of std_logic_vector(7 downto 0);
+    signal tile_ram    : t_tile_ram := (others => (others => '0'));
+    signal s_tile_data : std_logic_vector(7 downto 0) := (others => '0');
+    signal s_tile_g    : std_logic_vector(7 downto 0) := (others => '0');
+    signal s_fill_cnt  : unsigned(7 downto 0) := (others => '0');
+    signal s_filling   : std_logic := '0';
 
     signal s_mem_y      : std_logic_vector(9 downto 0) := (others => '0');
     signal s_mem_uv     : std_logic_vector(19 downto 0) := (others => '0');
@@ -373,7 +387,13 @@ begin
                 elsif s_cooldown /= 0 then
                     s_cooldown <= s_cooldown - 1;
                 elsif unsigned(s_lfsr_fast(9 downto 0)) < s_stability then
-                    v_len := resize(unsigned(s_lfsr_fast(4 downto 1)), 5) + 2;
+                    -- Low Stability gets short bursts; high Stability gets
+                    -- long ones, so the low end stays subtle.
+                    if s_stability(9) = '0' then
+                        v_len := resize(unsigned(s_lfsr_fast(2 downto 1)), 5) + 1;
+                    else
+                        v_len := resize(unsigned(s_lfsr_fast(4 downto 1)), 5) + 2;
+                    end if;
                     s_burst_len  <= v_len(3 downto 0);
                     s_burst_type <= unsigned(s_lfsr_fast(6 downto 5));
                     s_burst_int  <= s_stability;
@@ -475,6 +495,53 @@ begin
     end process;
 
     -- ========================================================================
+    -- Tile map fill: regenerate all 256 cells during vertical blanking.
+    -- Cells are only populated when the Blocks knob is up, so at 0 the map
+    -- stays empty and macroblocking is off.
+    -- ========================================================================
+    p_tile_fill : process(clk)
+        variable v_mode : std_logic_vector(1 downto 0);
+        variable v_data : std_logic_vector(7 downto 0);
+    begin
+        if rising_edge(clk) then
+            if s_vsync_fall = '1' then
+                s_filling  <= '1';
+                s_fill_cnt <= (others => '0');
+            elsif s_filling = '1' then
+                if unsigned(s_lfsr_fast(9 downto 0)) < s_blocks_eff then
+                    v_mode := s_lfsr_fast(11 downto 10);
+                    if v_mode = "00" then
+                        v_mode := "01";      -- no empty cells on a hit
+                    end if;
+                    v_data := v_mode & s_lfsr_fast(5 downto 1)
+                              & s_lfsr_fast(0);
+                else
+                    v_data := (others => '0');
+                end if;
+                tile_ram(to_integer(s_fill_cnt)) <= v_data;
+
+                if s_fill_cnt = 255 then
+                    s_filling <= '0';
+                else
+                    s_fill_cnt <= s_fill_cnt + 1;
+                end if;
+            end if;
+        end if;
+    end process;
+
+    -- ========================================================================
+    -- Tile map read (1 clock).  s_tile_data trails the pixel by one cycle,
+    -- which shifts cell boundaries by a pixel: invisible at 16 px cells.
+    -- ========================================================================
+    p_tile_read : process(clk)
+    begin
+        if rising_edge(clk) then
+            s_tile_data <= tile_ram(
+                to_integer(s_line_cnt(8 downto 5) & s_x0(8 downto 5)));
+        end if;
+    end process;
+
+    -- ========================================================================
     -- Active-pixel counter (wraps modulo 512)
     -- ========================================================================
     p_pixel_count : process(clk)
@@ -521,6 +588,8 @@ begin
         variable v_amt   : unsigned(9 downto 0);
         variable v_seg   : signed(10 downto 0);
         variable v_roll  : signed(10 downto 0);
+        variable v_tmode : std_logic_vector(1 downto 0);
+        variable v_toff  : signed(10 downto 0);
     begin
         if rising_edge(clk) then
             -- Tear bursts boost the tear amount, but only if Tear is up.
@@ -549,14 +618,22 @@ begin
                 s_fine_off <= resize(shift_right(v_fine, 4), 6);
             end if;
 
-            -- Hold: a block (or the whole line) is not written and is read
-            -- back at its own address, so frozen content stays in place.
-            if s_variation = '0' then
-                v_held := s_frame_hold(to_integer(s_x0(8 downto 4)));
+            -- Tile map: mode 01 shifts a cell, mode 10 freezes it, mode 11
+            -- recolours it in the data stage.
+            v_tmode := s_tile_data(7 downto 6);
+            v_toff  := resize(
+                (resize(signed('0' & s_tile_data(5 downto 1)), 11)
+                 - to_signed(16, 11)) * 8, 11);
+
+            -- Hold: tile cells (Blocks mode) or whole lines (Lines mode) are
+            -- not written and are read back at their own address.
+            if s_variation = '1' then
+                v_held := s_frame_hold(to_integer(s_line_cnt(4 downto 0)))
+                          and s_burst_active;
             else
-                v_held := s_frame_hold(to_integer(s_line_cnt(4 downto 0)));
+                v_held := '1' when v_tmode = "10" and s_burst_active = '1'
+                               and s_blocks_eff /= 0 else '0';
             end if;
-            v_held := v_held and s_burst_active;
 
             -- Write side.  In Regen mode the store is rewritten from its own
             -- bent read, so the frame content recirculates and slowly smears
@@ -607,6 +684,10 @@ begin
                           + resize(v_seg, 13)
                           + resize(s_fine_off, 13)
                           + resize(v_roll, 13);
+                if s_variation = '0' and v_tmode = "01"
+                   and s_burst_active = '1' then
+                    v_addr := v_addr + resize(v_toff, 13);
+                end if;
                 v_rd := unsigned(v_addr(C_BUF_DEPTH - 1 downto 0));
             end if;
             s_rd_addr <= v_rd;
@@ -680,6 +761,8 @@ begin
                 s_gate_u <= unsigned(s_live_u);
                 s_gate_v <= unsigned(s_live_v);
             end if;
+
+            s_tile_g <= s_tile_data;
         end if;
     end process;
 
@@ -757,6 +840,19 @@ begin
                             v_v := s_gate_u;
                         end if;
                 end case;
+            end if;
+
+            -- Tile recolour cells: negative blocks or a luma/chroma swap.
+            if s_tile_g(7 downto 6) = "11" and s_burst_active = '1' then
+                if s_tile_g(0) = '0' then
+                    v_y := not v_y;
+                    v_u := not v_u;
+                    v_v := not v_v;
+                else
+                    v_y := s_gate_u;
+                    v_u := s_gate_y;
+                    v_v := not s_gate_v;
+                end if;
             end if;
 
             s_corr_y <= std_logic_vector(v_y);
