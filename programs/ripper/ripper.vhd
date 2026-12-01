@@ -22,51 +22,48 @@
 --
 -- Overview:
 --   A controllable HDMI / TMDS corruption emulation in the pixel domain.
---   Inspired by the BPMC HDK-01, Teletect Rambend and Teletect Enhancer:
---   small and large line tears, stalled read clocks (strobes), frame-frozen
---   blocks or lines, prism (chroma/luma address separation), posterized data
---   corruption, continuous chroma rotation, and a soft luma key.
+--   Inspired by the BPMC HDK-01 raw HDMI output: the program alternates
+--   clean frames with short glitch bursts, and each burst picks a family
+--   (tear / data / freeze / roll) so the corruption keeps changing character.
 --
---   The engine is a single 512-sample ring store per channel group
---   (Y and packed UV), written with live pixels and re-read at a bent
---   address.  Because the store is one-dimensional and re-read on every
---   line, address bends become vertical bands, held regions persist and
---   repeat, and prism offsets drag chroma away from luma.
+--   The engine is a 512-sample ring store per channel group (Y and packed
+--   UV), written with live pixels and re-read at a bent address.  A spatial
+--   gate switches whole 16-pixel cells between live and bent video, which
+--   reads as digital dropouts rather than a smooth ghost.  Data bursts
+--   corrupt individual channels (bit noise, inversion, posterize, lane swap)
+--   to mimic broken TMDS lanes.  Freeze bursts hold the store and slide the
+--   frozen window, like a frame-sync freeze on an analog mixer.  Roll bursts
+--   add a moving horizontal offset.
 --
---   Stability is the master control: every stochastic event (tear depth,
---   strobe trigger, hold density, posterize depth) is scaled by it.  At
---   Stability = 0 the stochastic path is fully closed (damage = 0), so the
---   wet path equals the live signal; Color and Key remain manual,
---   deterministic controls.
+--   Stability sets burst rate and depth.  Each control scales by Stability,
+--   so at Stability = 0 there are no bursts and the wet path equals the live
+--   signal; Color and Key remain manual, deterministic controls.
 --
 -- Resources:
 --   5 EBR  (512x10 Y store, 512x20 UV store, read/write ports)
---   ~5,200 LCs
 --   2x lfsr16 (pixel-rate + line-rate)
---   3x interpolator_u (live/bent damage crossfade)
 --   3x interpolator_u (dry/wet mix)
 --
--- Pipeline (20 clocks total, divisible by 4):
+-- Pipeline (16 clocks total, divisible by 4):
 --   1 clk  : input registers + pixel counter
 --   1 clk  : address computation (write + bent read) + write data
 --   1 clk  : BRAM read latency
---   4 clk  : interpolator_u live/bent damage crossfade
---   1 clk  : data corruption (posterize)
---   1 clk  : chroma rotation basis select
---   1 clk  : chroma rotation fraction + clamp
+--   1 clk  : spatial live/bent cell gate
+--   1 clk  : channel / data corruption
+--   1 clk  : chroma rotation (8 discrete hue steps)
 --   1 clk  : key alpha + aligned key data
 --   1 clk  : key composite
 --   3 clk  : alignment registers
 --   4 clk  : interpolator_u dry/wet mix
 --   1 clk  : output register
---   Total: 20 clocks (C_PROCESSING_DELAY_CLKS)
+--   Total: 16 clocks (C_PROCESSING_DELAY_CLKS)
 --
 -- Parameters:
---   Pot 1  (registers_in(0))  : Stability  -- master depth / wet blend
---   Pot 2  (registers_in(1))  : Tear       -- small jitter + large line jumps
---   Pot 3  (registers_in(2))  : Strobe     -- read-address stalls
---   Pot 4  (registers_in(3))  : Hold       -- frame-frozen blocks or lines
---   Pot 5  (registers_in(4))  : Color      -- continuous chroma rotation
+--   Pot 1  (registers_in(0))  : Stability  -- burst rate + depth
+--   Pot 2  (registers_in(1))  : Tear       -- segment jitter + large jumps
+--   Pot 3  (registers_in(2))  : Data       -- channel / bit corruption
+--   Pot 4  (registers_in(3))  : Blocks     -- frame-frozen blocks or lines
+--   Pot 5  (registers_in(4))  : Color      -- 8-step chroma rotation
 --   Pot 6  (registers_in(5))  : Key        -- soft luma key threshold
 --   Tog 7  (registers_in(6)(0)) : Freeze   -- stop writing the store
 --   Tog 8  (registers_in(6)(1)) : Key BG   -- black / white
@@ -88,11 +85,11 @@ architecture ripper of program_top is
 
     -- Total program_top latency.  Must equal the real data latency and be
     -- divisible by 4 for YUV422 chroma / Sync Out phase alignment.
-    constant C_PROCESSING_DELAY_CLKS : integer := 20;
-    -- Delay-chain index feeding the mix interpolator (data shown in cycle 15).
-    constant C_DRY_TAP               : integer := 14;
-    -- Delay-chain index feeding the output register (sampled at edge 20).
-    constant C_SYNC_TAP              : integer := 18;
+    constant C_PROCESSING_DELAY_CLKS : integer := 16;
+    -- Delay-chain index feeding the mix interpolator (data shown in cycle 11).
+    constant C_DRY_TAP               : integer := 10;
+    -- Delay-chain index feeding the output register (sampled at edge 16).
+    constant C_SYNC_TAP              : integer := 14;
 
     -- 512-sample ring store (2^9)
     constant C_BUF_DEPTH : integer := 9;
@@ -107,8 +104,8 @@ architecture ripper of program_top is
     -- ========================================================================
     signal s_stability   : unsigned(9 downto 0);
     signal s_tear        : unsigned(9 downto 0);
-    signal s_strobe      : unsigned(9 downto 0);
-    signal s_hold        : unsigned(9 downto 0);
+    signal s_data        : unsigned(9 downto 0);
+    signal s_blocks      : unsigned(9 downto 0);
     signal s_color       : unsigned(9 downto 0);
     signal s_key_thresh  : unsigned(9 downto 0);
     signal s_mix_amount  : unsigned(9 downto 0);
@@ -123,10 +120,8 @@ architecture ripper of program_top is
     -- Derived (stability-scaled) parameters
     -- ========================================================================
     signal s_tear_eff     : unsigned(9 downto 0);
-    signal s_strobe_eff   : unsigned(9 downto 0);
-    signal s_hold_eff     : unsigned(9 downto 0);
-    signal s_damage       : unsigned(9 downto 0);
-    signal s_corrupt_bits : unsigned(2 downto 0);
+    signal s_data_eff     : unsigned(9 downto 0);
+    signal s_blocks_eff   : unsigned(9 downto 0);
 
     -- ========================================================================
     -- Random sources
@@ -135,7 +130,16 @@ architecture ripper of program_top is
     signal s_lfsr_line   : std_logic_vector(15 downto 0);
     signal s_hsync_fall  : std_logic := '0';
     signal s_vsync_fall  : std_logic := '0';
-    signal s_strobe_fire : std_logic;
+
+    -- ========================================================================
+    -- Burst engine: glitch windows separated by clean frames
+    -- ========================================================================
+    signal s_burst_len    : unsigned(3 downto 0) := (others => '0');
+    signal s_cooldown     : unsigned(2 downto 0) := (others => '0');
+    signal s_burst_active : std_logic := '0';
+    signal s_burst_type   : unsigned(1 downto 0) := (others => '0');
+    signal s_burst_int    : unsigned(9 downto 0) := (others => '0');
+    signal s_roll_off     : signed(9 downto 0) := (others => '0');
 
     -- ========================================================================
     -- Position counters / edges
@@ -172,15 +176,17 @@ architecture ripper of program_top is
 
     signal s_rd_addr    : unsigned(C_BUF_DEPTH - 1 downto 0) := (others => '0');
     signal s_uv_rd_addr : unsigned(C_BUF_DEPTH - 1 downto 0) := (others => '0');
-    signal s_line_off   : signed(10 downto 0) := (others => '0');
+    signal s_seg0_off   : signed(10 downto 0) := (others => '0');
+    signal s_seg1_off   : signed(10 downto 0) := (others => '0');
     signal s_fine_off   : signed(5 downto 0) := (others => '0');
     signal s_prism_off  : unsigned(C_BUF_DEPTH - 1 downto 0) := (others => '0');
+    signal s_roll_en    : std_logic := '0';
+    signal s_freeze_evt : std_logic := '0';
 
     -- Hold: s_hold_mask accumulates one random bit per line; it is latched
     -- into s_frame_hold at vsync so blocks/lines stay held for a whole frame.
     signal s_hold_mask  : std_logic_vector(31 downto 0) := (others => '0');
     signal s_frame_hold : std_logic_vector(31 downto 0) := (others => '0');
-    signal s_hold_cnt   : unsigned(4 downto 0) := (others => '0');
 
     signal s_mem_y      : std_logic_vector(9 downto 0) := (others => '0');
     signal s_mem_uv     : std_logic_vector(19 downto 0) := (others => '0');
@@ -191,24 +197,25 @@ architecture ripper of program_top is
     signal s_live_v     : std_logic_vector(9 downto 0) := (others => '0');
 
     -- ========================================================================
-    -- Damage crossfade (live <-> bent store), 4 clocks
+    -- Spatial live/bent gate (replaces the smooth damage crossfade)
     -- ========================================================================
-    signal s_dmg_y : unsigned(9 downto 0);
-    signal s_dmg_u : unsigned(9 downto 0);
-    signal s_dmg_v : unsigned(9 downto 0);
+    signal s_bend_sel : std_logic := '0';
+    signal s_gate_y, s_gate_u, s_gate_v : unsigned(9 downto 0) := (others => '0');
 
     -- ========================================================================
-    -- Data corruption
+    -- Channel / data-line corruption
     -- ========================================================================
+    signal s_data_hit  : std_logic := '0';
+    signal s_data_mode : unsigned(1 downto 0) := (others => '0');
+    signal s_data_seed : unsigned(9 downto 0) := (others => '0');
+    signal s_ch_en     : std_logic_vector(2 downto 0) := (others => '0');
     signal s_corr_y : std_logic_vector(9 downto 0) := (others => '0');
     signal s_corr_u : std_logic_vector(9 downto 0) := (others => '0');
     signal s_corr_v : std_logic_vector(9 downto 0) := (others => '0');
 
     -- ========================================================================
-    -- Chroma rotation
+    -- Chroma rotation (8 discrete hue steps, no multipliers)
     -- ========================================================================
-    signal s_bu, s_bv, s_nu, s_nv : signed(11 downto 0) := (others => '0');
-    signal s_col_y                : unsigned(9 downto 0) := (others => '0');
     signal s_rot_y, s_rot_u, s_rot_v : unsigned(9 downto 0) := (others => '0');
 
     -- ========================================================================
@@ -260,6 +267,46 @@ architecture ripper of program_top is
     end function;
 
     ------------------------------------------------------------------------
+    -- Tear offset for one line segment: centred jitter plus an optional
+    -- large 1/8..1/2 store jump.  Different seeds give independent segments.
+    ------------------------------------------------------------------------
+    function tear_off(seed : std_logic_vector(15 downto 0);
+                      amt  : unsigned(9 downto 0)) return signed is
+        variable v_small : signed(10 downto 0);
+        variable v_mag   : unsigned(8 downto 0);
+        variable v_big   : signed(10 downto 0);
+    begin
+        v_small := resize(shift_right(
+            (signed('0' & seed(8 downto 0)) - 256)
+            * signed('0' & amt(9 downto 2)), 10), 11);
+
+        v_mag := to_unsigned(48, 9) + resize(amt(9 downto 2), 9);
+        if v_mag > 256 then
+            v_mag := to_unsigned(256, 9);
+        end if;
+
+        if unsigned(seed(15 downto 6)) < resize(amt(9 downto 2), 10) then
+            if seed(15) = '1' then
+                v_big := resize(signed('0' & v_mag), 11);
+            else
+                v_big := -resize(signed('0' & v_mag), 11);
+            end if;
+        else
+            v_big := (others => '0');
+        end if;
+
+        return v_small + v_big;
+    end function;
+
+    ------------------------------------------------------------------------
+    -- Multiply a signed value by 3/4 without a multiplier.
+    ------------------------------------------------------------------------
+    function three_quarters(v : signed(12 downto 0)) return signed is
+    begin
+        return resize(shift_right(v, 1) + shift_right(v, 2), 13);
+    end function;
+
+    ------------------------------------------------------------------------
     -- Clamp a signed 13-bit value to 10-bit unsigned
     ------------------------------------------------------------------------
     function clamp_u10(v : signed(12 downto 0)) return unsigned is
@@ -280,8 +327,8 @@ begin
     -- ========================================================================
     s_stability  <= unsigned(registers_in(0));
     s_tear       <= unsigned(registers_in(1));
-    s_strobe     <= unsigned(registers_in(2));
-    s_hold       <= unsigned(registers_in(3));
+    s_data       <= unsigned(registers_in(2));
+    s_blocks     <= unsigned(registers_in(3));
     s_color      <= unsigned(registers_in(4));
     s_key_thresh <= unsigned(registers_in(5));
     s_freeze     <= registers_in(6)(0);
@@ -299,20 +346,60 @@ begin
     begin
         if rising_edge(clk) then
             s_tear_eff     <= scale_eff(s_tear, s_stability);
-            s_strobe_eff   <= scale_eff(s_strobe, s_stability);
-            s_hold_eff     <= scale_eff(s_hold, s_stability);
-            s_corrupt_bits <= s_stability(9 downto 7);
+            s_data_eff     <= scale_eff(s_data, s_stability);
+            s_blocks_eff   <= scale_eff(s_blocks, s_stability);
         end if;
     end process;
 
-    -- Stability is also the overall live/bent crossfade.  The individual
-    -- knobs set how strong an artifact is when it does occur; Stability sets
-    -- how much of the bent path reaches the output.  With every knob at zero
-    -- the bent path reads its own address, so the result still equals live.
-    p_damage : process(clk)
+    -- ========================================================================
+    -- Burst engine
+    --   Stability sets the chance of a burst starting each frame.  A burst
+    --   lasts 1..16 frames, then the output always returns to clean for a few
+    --   frames.  Each burst picks a family: tear / data / freeze / roll.
+    -- ========================================================================
+    p_burst : process(clk)
+        variable v_len : unsigned(4 downto 0);
     begin
         if rising_edge(clk) then
-            s_damage <= s_stability;
+            if s_vsync_fall = '1' then
+                if s_burst_len /= 0 then
+                    s_burst_len <= s_burst_len - 1;
+                    if s_burst_len = 1 then
+                        s_cooldown <= to_unsigned(3, 3);  -- clean gap
+                    end if;
+                    if s_burst_type = "11" then
+                        s_roll_off <= s_roll_off + 53;  -- rolling sync bar
+                    end if;
+                elsif s_cooldown /= 0 then
+                    s_cooldown <= s_cooldown - 1;
+                elsif unsigned(s_lfsr_fast(9 downto 0)) < s_stability then
+                    v_len := resize(unsigned(s_lfsr_fast(4 downto 1)), 5) + 2;
+                    s_burst_len  <= v_len(3 downto 0);
+                    s_burst_type <= unsigned(s_lfsr_fast(6 downto 5));
+                    s_burst_int  <= s_stability;
+                    s_roll_off   <= signed(s_lfsr_fast(9 downto 0));
+                end if;
+            end if;
+
+            if s_burst_len /= 0 then
+                s_burst_active <= '1';
+            else
+                s_burst_active <= '0';
+            end if;
+
+            if s_burst_len /= 0 and s_burst_type = "11"
+               and s_tear_eff /= 0 then
+                s_roll_en <= '1';
+            else
+                s_roll_en <= '0';
+            end if;
+
+            if s_burst_len /= 0 and s_burst_type = "10"
+               and s_blocks_eff /= 0 then
+                s_freeze_evt <= '1';
+            else
+                s_freeze_evt <= '0';
+            end if;
         end if;
     end process;
 
@@ -328,9 +415,6 @@ begin
                  enable => s_hsync_fall and (not s_freeze),
                  seed => x"1234", load => '0',
                  q => s_lfsr_line);
-
-    s_strobe_fire <= '1' when unsigned(s_lfsr_fast(9 downto 0)) < s_strobe_eff
-                     else '0';
 
     -- Prism drag: chroma read trails luma by a fixed amount plus Tear depth.
     s_prism_off <= to_unsigned(16, C_BUF_DEPTH)
@@ -380,7 +464,7 @@ begin
                 s_frame_hold <= s_hold_mask;
             end if;
             if s_hsync_fall = '1' then
-                if unsigned(s_lfsr_line(9 downto 0)) < s_hold_eff then
+                if unsigned(s_lfsr_line(9 downto 0)) < s_blocks_eff then
                     v_bit := '1';
                 else
                     v_bit := '0';
@@ -425,63 +509,54 @@ begin
 
     -- ========================================================================
     -- Stage 1: write address / bent read address / write data
-    --   Write:  addr = x (mod 512), inhibited by Freeze or held block
-    --   Read:   addr = x +/- line offset, frozen by strobe hold counter
+    --   Write:  addr = x (mod 512), inhibited by Freeze, freeze events or
+    --           held blocks
+    --   Read:   addr = x + segment tear + fine jitter + roll offset
     -- ========================================================================
     p_addr : process(clk)
-        variable v_small  : signed(10 downto 0);
-        variable v_big    : signed(10 downto 0);
-        variable v_mag    : unsigned(8 downto 0);
-        variable v_fine   : signed(11 downto 0);
-        variable v_addr   : signed(11 downto 0);
-        variable v_rd     : unsigned(C_BUF_DEPTH - 1 downto 0);
-        variable v_held   : std_logic;
+        variable v_fine  : signed(11 downto 0);
+        variable v_addr  : signed(12 downto 0);
+        variable v_rd    : unsigned(C_BUF_DEPTH - 1 downto 0);
+        variable v_held  : std_logic;
+        variable v_amt   : unsigned(9 downto 0);
+        variable v_seg   : signed(10 downto 0);
+        variable v_roll  : signed(10 downto 0);
     begin
         if rising_edge(clk) then
-            -- ----------------------------------------------------------------
-            -- Small tear: centred LFSR jitter, up to ~1/8 of the store.
-            -- ----------------------------------------------------------------
-            v_small := resize(shift_right(
-                (signed('0' & s_lfsr_line(8 downto 0)) - 256)
-                * signed('0' & s_tear_eff(9 downto 2)), 10), 11);
-
-            -- ----------------------------------------------------------------
-            -- Large tear: on a fraction of lines, add a 1/8..1/2 store jump.
-            -- ----------------------------------------------------------------
-            v_mag := to_unsigned(48, 9) + resize(s_tear_eff(9 downto 2), 9);
-            if v_mag > 256 then
-                v_mag := to_unsigned(256, 9);
-            end if;
-            if unsigned(s_lfsr_line(9 downto 0)) <
-               resize(s_tear_eff(9 downto 2), 10) then
-                if s_lfsr_line(15) = '1' then
-                    v_big := resize(signed('0' & v_mag), 11);
+            -- Tear bursts boost the tear amount, but only if Tear is up.
+            if s_burst_active = '1' and s_burst_type = "00"
+               and s_tear_eff /= 0 then
+                if s_tear_eff > s_burst_int then
+                    v_amt := s_tear_eff;
                 else
-                    v_big := -resize(signed('0' & v_mag), 11);
+                    v_amt := s_burst_int;
                 end if;
             else
-                v_big := (others => '0');
+                v_amt := s_tear_eff;
             end if;
-            s_line_off <= v_small + v_big;
 
-            -- ----------------------------------------------------------------
-            -- Fine tear: a new small offset every 32 pixels inside the line.
-            -- ----------------------------------------------------------------
-            if s_x0(4 downto 0) = "00000" then
-                v_fine := (signed('0' & s_lfsr_fast(4 downto 0)) - 16)
-                          * signed('0' & s_tear_eff(9 downto 5));
+            -- Two independent segment offsets, re-rolled at line start.
+            if s_hsync_fall = '1' then
+                s_seg0_off <= tear_off(s_lfsr_line, v_amt);
+                s_seg1_off <= tear_off(
+                    s_lfsr_line(6 downto 0) & s_lfsr_line(15 downto 7), v_amt);
+            end if;
+
+            -- Fine jitter: a new small offset every 16 pixels.
+            if s_x0(3 downto 0) = "0000" then
+                v_fine := (signed('0' & s_lfsr_fast(5 downto 0)) - 32)
+                          * signed('0' & v_amt(9 downto 6));
                 s_fine_off <= resize(shift_right(v_fine, 4), 6);
             end if;
 
-            -- ----------------------------------------------------------------
             -- Hold: a block (or the whole line) is not written and is read
             -- back at its own address, so frozen content stays in place.
-            -- ----------------------------------------------------------------
             if s_variation = '0' then
                 v_held := s_frame_hold(to_integer(s_x0(8 downto 4)));
             else
                 v_held := s_frame_hold(to_integer(s_line_cnt(4 downto 0)));
             end if;
+            v_held := v_held and s_burst_active;
 
             -- Write side.  In Regen mode the store is rewritten from its own
             -- bent read, so the frame content recirculates and slowly smears
@@ -505,28 +580,38 @@ begin
                 s_wr_u <= s_u0;
                 s_wr_v <= s_v0;
             end if;
-            s_wr_en   <= s_avid0 and (not s_freeze) and (not v_held);
+            s_wr_en   <= s_avid0 and (not s_freeze) and (not s_freeze_evt)
+                         and (not v_held);
 
             -- Read side
-            if s_hold_cnt /= 0 then
-                s_hold_cnt <= s_hold_cnt - 1;
-                v_rd := s_rd_addr;              -- stall: repeat current sample
-            else
-                if v_held = '1' then
-                    v_rd := s_x0;               -- frozen: read in place
-                else
-                    v_addr := resize(signed('0' & s_x0), 12)
-                              + resize(s_line_off, 12)
-                              + resize(s_fine_off, 12);
-                    v_rd := unsigned(v_addr(C_BUF_DEPTH - 1 downto 0));
-                end if;
-                s_rd_addr <= v_rd;
-                if s_strobe_fire = '1' then
-                    s_hold_cnt <= resize(shift_right(s_strobe_eff, 6), 5) + 1;
-                end if;
+            v_seg := s_seg0_off;
+            if s_x0(8) = '1' then
+                v_seg := s_seg1_off;
             end if;
 
-            if s_prism = '1' and v_held = '0' then
+            v_roll := (others => '0');
+            if s_roll_en = '1' then
+                v_roll := resize(s_roll_off, 11);
+            end if;
+
+            if s_freeze_evt = '1' then
+                -- Frame-sync freeze: hold the store content and slide the
+                -- frozen window instead of dropping to black.
+                v_addr := resize(signed('0' & s_x0), 13)
+                          + resize(s_roll_off, 13);
+                v_rd := unsigned(v_addr(C_BUF_DEPTH - 1 downto 0));
+            elsif v_held = '1' then
+                v_rd := s_x0;               -- frozen: read in place
+            else
+                v_addr := resize(signed('0' & s_x0), 13)
+                          + resize(v_seg, 13)
+                          + resize(s_fine_off, 13)
+                          + resize(v_roll, 13);
+                v_rd := unsigned(v_addr(C_BUF_DEPTH - 1 downto 0));
+            end if;
+            s_rd_addr <= v_rd;
+
+            if s_prism = '1' and v_held = '0' and s_freeze_evt = '0' then
                 s_uv_rd_addr <= v_rd - s_prism_off;
             else
                 s_uv_rd_addr <= v_rd;
@@ -568,97 +653,151 @@ begin
     end process;
 
     -- ========================================================================
-    -- Damage crossfade: live (t=0) to bent store (t=max), 4 clocks
+    -- Spatial live/bent gate (1 clock).  Whole 16-pixel cells switch to the
+    -- bent store, so mixing reads as digital dropout blocks, not a smooth
+    -- ghost.  Outside a glitch burst the cell gate is closed: clean picture.
     -- ========================================================================
-    dmg_y_inst : entity work.interpolator_u
-        generic map(G_WIDTH => 10, G_FRAC_BITS => 8,
-                    G_OUTPUT_MIN => 0, G_OUTPUT_MAX => 1023)
-        port map(clk => clk, enable => '1',
-                 a => unsigned(s_live_y), b => unsigned(s_mem_y),
-                 t => s_damage(9 downto 2), result => s_dmg_y, valid => open);
-
-    dmg_u_inst : entity work.interpolator_u
-        generic map(G_WIDTH => 10, G_FRAC_BITS => 8,
-                    G_OUTPUT_MIN => 0, G_OUTPUT_MAX => 1023)
-        port map(clk => clk, enable => '1',
-                 a => unsigned(s_live_u), b => unsigned(s_mem_uv(19 downto 10)),
-                 t => s_damage(9 downto 2), result => s_dmg_u, valid => open);
-
-    dmg_v_inst : entity work.interpolator_u
-        generic map(G_WIDTH => 10, G_FRAC_BITS => 8,
-                    G_OUTPUT_MIN => 0, G_OUTPUT_MAX => 1023)
-        port map(clk => clk, enable => '1',
-                 a => unsigned(s_live_v), b => unsigned(s_mem_uv(9 downto 0)),
-                 t => s_damage(9 downto 2), result => s_dmg_v, valid => open);
-
-    -- ========================================================================
-    -- Data corruption: posterize by Stability MSBs.
-    -- ========================================================================
-    p_corrupt : process(clk)
-        variable v_mask : unsigned(9 downto 0);
+    p_gate : process(clk)
     begin
         if rising_edge(clk) then
-            v_mask := not (shift_left(to_unsigned(1, 10),
-                                       to_integer(s_corrupt_bits)) - 1);
-            s_corr_y <= std_logic_vector(s_dmg_y and v_mask);
-            s_corr_u <= std_logic_vector(s_dmg_u and v_mask);
-            s_corr_v <= std_logic_vector(s_dmg_v and v_mask);
+            if s_x0(3 downto 0) = "0000" then
+                if s_burst_active = '1'
+                   and (s_tear_eff /= 0 or s_roll_en = '1'
+                        or s_freeze_evt = '1' or s_blocks_eff /= 0)
+                   and unsigned(s_lfsr_fast(9 downto 0)) < s_stability then
+                    s_bend_sel <= '1';
+                else
+                    s_bend_sel <= '0';
+                end if;
+            end if;
+
+            if s_bend_sel = '1' then
+                s_gate_y <= unsigned(s_mem_y);
+                s_gate_u <= unsigned(s_mem_uv(19 downto 10));
+                s_gate_v <= unsigned(s_mem_uv(9 downto 0));
+            else
+                s_gate_y <= unsigned(s_live_y);
+                s_gate_u <= unsigned(s_live_u);
+                s_gate_v <= unsigned(s_live_v);
+            end if;
         end if;
     end process;
 
     -- ========================================================================
-    -- Chroma rotation: 4-quadrant basis with 8-step linear crossfade.
-    --   (U,V) -> (-V,U) -> (-U,-V) -> (V,-U) -> (U,V)
-    -- Angle 0 leaves colour untouched; midpoints dip chroma amplitude,
-    -- which reads as a rotating / desaturating colour drag.
+    -- Data-line corruption.  Every 16 pixels a block may be hit by a random
+    -- operator on individual channels, mimicking corrupted TMDS lanes:
+    -- bit noise, channel inversion, posterize, channel swap.
     -- ========================================================================
-    p_color_a : process(clk)
-        variable cu, cv : signed(11 downto 0);
+    p_data_ctl : process(clk)
+        variable v_amt : unsigned(9 downto 0);
     begin
         if rising_edge(clk) then
-            cu := resize(signed('0' & s_corr_u), 12) - to_signed(512, 12);
-            cv := resize(signed('0' & s_corr_v), 12) - to_signed(512, 12);
+            -- Data bursts boost the amount, but only if Data is up.
+            if s_burst_active = '1' and s_burst_type = "01"
+               and s_data_eff /= 0 then
+                if s_data_eff > s_burst_int then
+                    v_amt := s_data_eff;
+                else
+                    v_amt := s_burst_int;
+                end if;
+            else
+                v_amt := s_data_eff;
+            end if;
 
-            case s_color(9 downto 8) is
-                when "00" =>
-                    s_bu <= cu;   s_bv <= cv;
-                    s_nu <= -cv;  s_nv <= cu;
-                when "01" =>
-                    s_bu <= -cv;  s_bv <= cu;
-                    s_nu <= -cu;  s_nv <= -cv;
-                when "10" =>
-                    s_bu <= -cu;  s_bv <= -cv;
-                    s_nu <= cv;   s_nv <= -cu;
-                when others =>
-                    s_bu <= cv;   s_bv <= -cu;
-                    s_nu <= cu;   s_nv <= cv;
+            if s_x0(3 downto 0) = "0000" then
+                if s_burst_active = '1' and
+                   unsigned(s_lfsr_fast(9 downto 0)) < v_amt then
+                    s_data_hit <= '1';
+                else
+                    s_data_hit <= '0';
+                end if;
+                s_data_mode <= unsigned(s_lfsr_fast(11 downto 10));
+                s_data_seed <= unsigned(s_lfsr_fast(9 downto 0));
+                s_ch_en     <= s_lfsr_fast(14 downto 12);
+            end if;
+        end if;
+    end process;
+
+    p_data : process(clk)
+        variable v_y, v_u, v_v : unsigned(9 downto 0);
+        variable v_mask : unsigned(9 downto 0);
+        variable v_sh   : integer range 4 to 7;
+    begin
+        if rising_edge(clk) then
+            v_y := s_gate_y;
+            v_u := s_gate_u;
+            v_v := s_gate_v;
+
+            if s_data_hit = '1' then
+                case s_data_mode is
+                    when "00" =>
+                        -- Bit noise
+                        if s_ch_en(0) = '1' then v_y := v_y xor s_data_seed; end if;
+                        if s_ch_en(1) = '1' then v_u := v_u xor s_data_seed; end if;
+                        if s_ch_en(2) = '1' then v_v := v_v xor s_data_seed; end if;
+                    when "01" =>
+                        -- Channel inversion
+                        if s_ch_en(0) = '1' then v_y := not v_y; end if;
+                        if s_ch_en(1) = '1' then v_u := not v_u; end if;
+                        if s_ch_en(2) = '1' then v_v := not v_v; end if;
+                    when "10" =>
+                        -- Posterize (4..7 bits kept)
+                        v_sh := 4 + to_integer(s_data_seed(1 downto 0));
+                        v_mask := not (shift_left(to_unsigned(1, 10), v_sh) - 1);
+                        if s_ch_en(0) = '1' then v_y := v_y and v_mask; end if;
+                        if s_ch_en(1) = '1' then v_u := v_u and v_mask; end if;
+                        if s_ch_en(2) = '1' then v_v := v_v and v_mask; end if;
+                    when others =>
+                        -- Lane swap
+                        if s_ch_en(0) = '1' then
+                            v_y := s_gate_u;
+                            v_u := s_gate_y;
+                        end if;
+                        if s_ch_en(2) = '1' then
+                            v_v := s_gate_u;
+                        end if;
+                end case;
+            end if;
+
+            s_corr_y <= std_logic_vector(v_y);
+            s_corr_u <= std_logic_vector(v_u);
+            s_corr_v <= std_logic_vector(v_v);
+        end if;
+    end process;
+
+    -- ========================================================================
+    -- Chroma rotation: 8 discrete hue steps using swaps and 3/4 scaling.
+    -- ========================================================================
+    p_color : process(clk)
+        variable cu, cv : signed(12 downto 0);
+        variable v_sum  : signed(12 downto 0);
+        variable v_dif  : signed(12 downto 0);
+        variable ru, rv : signed(12 downto 0);
+    begin
+        if rising_edge(clk) then
+            cu := resize(signed('0' & s_corr_u), 13) - to_signed(512, 13);
+            cv := resize(signed('0' & s_corr_v), 13) - to_signed(512, 13);
+            v_sum := cu + cv;
+            v_dif := cu - cv;
+
+            case s_color(9 downto 7) is
+                when "000" => ru := cu; rv := cv;
+                when "001" => ru := three_quarters(v_dif);
+                              rv := three_quarters(v_sum);
+                when "010" => ru := -cv; rv := cu;
+                when "011" => ru := -three_quarters(v_sum);
+                              rv := three_quarters(v_dif);
+                when "100" => ru := -cu; rv := -cv;
+                when "101" => ru := -three_quarters(v_dif);
+                              rv := -three_quarters(v_sum);
+                when "110" => ru := cv; rv := -cu;
+                when others=> ru := three_quarters(v_sum);
+                              rv := -three_quarters(v_dif);
             end case;
 
-            s_col_y <= unsigned(s_corr_y);
-        end if;
-    end process;
-
-    p_color_b : process(clk)
-        variable v_frac : signed(3 downto 0);
-        variable v_du   : signed(11 downto 0);
-        variable v_dv   : signed(11 downto 0);
-        variable v_pu   : signed(15 downto 0);
-        variable v_pv   : signed(15 downto 0);
-        variable v_ru   : signed(12 downto 0);
-        variable v_rv   : signed(12 downto 0);
-    begin
-        if rising_edge(clk) then
-            v_frac := signed('0' & s_color(7 downto 5));  -- 0..7
-            v_du   := s_nu - s_bu;
-            v_dv   := s_nv - s_bv;
-            v_pu   := v_du * v_frac;
-            v_pv   := v_dv * v_frac;
-            v_ru   := resize(s_bu, 13) + resize(shift_right(v_pu, 3), 13);
-            v_rv   := resize(s_bv, 13) + resize(shift_right(v_pv, 3), 13);
-
-            s_rot_u <= clamp_u10(v_ru + 512);
-            s_rot_v <= clamp_u10(v_rv + 512);
-            s_rot_y <= s_col_y;
+            s_rot_y <= unsigned(s_corr_y);
+            s_rot_u <= clamp_u10(ru + 512);
+            s_rot_v <= clamp_u10(rv + 512);
         end if;
     end process;
 

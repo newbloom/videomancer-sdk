@@ -6,13 +6,13 @@
 [program]
 program_id = "com.newbloom.ripper"
 program_name = "Ripper"
-program_version = "1.1.0"
+program_version = "2.0.0"
 abi_version = ">=1.0,<2.0"
 author = "Todd Kleppinger"
 license = "GPL-3.0"
 categories = ["Glitch", "Signal", "Temporal"]
 program_type = "processing"
-description = "HDMI-style databending: small/large tears, strobes, frozen blocks or lines, prism drag and keying."
+description = "HDMI-style databending: bursty tears, corrupted data lanes, frame freezes and rolling sync, with prism drag."
 hardware_compatibility = ["rev_b"]
 core = "yuv444_30b"
 url = "https://github.com/newbloom/videomancer-sdk"
@@ -39,7 +39,7 @@ suffix_label = "%"
 
 [[parameter]]
 parameter_id = "rotary_potentiometer_3"
-name_label = "Strobe"
+name_label = "Data"
 control_mode = "linear"
 display_min_value = 0
 display_max_value = 100
@@ -49,7 +49,7 @@ suffix_label = "%"
 
 [[parameter]]
 parameter_id = "rotary_potentiometer_4"
-name_label = "Hold"
+name_label = "Blocks"
 control_mode = "linear"
 display_min_value = 0
 display_max_value = 100
@@ -114,62 +114,62 @@ initial_value = 1023
 display_float_digits = 1
 suffix_label = "%"
 
-
 [[preset]]
 name = "Tracking Tear"
-rotary_potentiometer_1 = 550
-rotary_potentiometer_2 = 450
-rotary_potentiometer_3 = 0
-rotary_potentiometer_4 = 80
-
-[[preset]]
-name = "Prism Drag"
-rotary_potentiometer_1 = 600
-rotary_potentiometer_2 = 60
-rotary_potentiometer_3 = 120
-rotary_potentiometer_5 = 620
-toggle_switch_9 = 1
-
-[[preset]]
-name = "Block Rot"
-rotary_potentiometer_1 = 400
-rotary_potentiometer_2 = 200
-rotary_potentiometer_4 = 480
-toggle_switch_10 = 1
-
-[[preset]]
-name = "Strobe Field"
 rotary_potentiometer_1 = 700
-rotary_potentiometer_2 = 40
-rotary_potentiometer_3 = 600
-
-[[preset]]
-name = "Channel Bleed"
-rotary_potentiometer_1 = 650
-rotary_potentiometer_5 = 700
-rotary_potentiometer_6 = 300
-toggle_switch_8 = 1
-toggle_switch_9 = 1
-
-
-[[preset]]
-name = "Big Tear"
-rotary_potentiometer_1 = 800
-rotary_potentiometer_2 = 900
+rotary_potentiometer_2 = 700
 rotary_potentiometer_3 = 0
 rotary_potentiometer_4 = 0
 
 [[preset]]
-name = "Held Blocks"
-rotary_potentiometer_1 = 650
-rotary_potentiometer_2 = 0
+name = "Big Tear"
+rotary_potentiometer_1 = 850
+rotary_potentiometer_2 = 950
 rotary_potentiometer_3 = 0
-rotary_potentiometer_4 = 550
+rotary_potentiometer_4 = 0
 
 [[preset]]
-name = "Held Lines"
+name = "TMDS Snow"
+rotary_potentiometer_1 = 800
+rotary_potentiometer_2 = 100
+rotary_potentiometer_3 = 900
+rotary_potentiometer_4 = 0
+
+[[preset]]
+name = "Lane Swap"
+rotary_potentiometer_1 = 750
+rotary_potentiometer_2 = 150
+rotary_potentiometer_3 = 650
+rotary_potentiometer_4 = 0
+rotary_potentiometer_5 = 300
+
+[[preset]]
+name = "Macroblock"
+rotary_potentiometer_1 = 700
+rotary_potentiometer_2 = 100
+rotary_potentiometer_3 = 0
+rotary_potentiometer_4 = 850
+
+[[preset]]
+name = "Frame Freeze"
 rotary_potentiometer_1 = 650
 rotary_potentiometer_2 = 0
 rotary_potentiometer_3 = 0
-rotary_potentiometer_4 = 550
-toggle_switch_11 = 1
+rotary_potentiometer_4 = 950
+toggle_switch_10 = 1
+
+[[preset]]
+name = "Chroma Fringe"
+rotary_potentiometer_1 = 600
+rotary_potentiometer_2 = 250
+rotary_potentiometer_3 = 350
+rotary_potentiometer_4 = 0
+rotary_potentiometer_5 = 500
+toggle_switch_9 = 1
+
+[[preset]]
+name = "Data Rot"
+rotary_potentiometer_1 = 550
+rotary_potentiometer_2 = 100
+rotary_potentiometer_3 = 450
+rotary_potentiometer_4 = 250
