@@ -6,13 +6,13 @@
 [program]
 program_id = "com.newbloom.ripper"
 program_name = "Ripper"
-program_version = "1.0.0"
+program_version = "1.1.0"
 abi_version = ">=1.0,<2.0"
 author = "Todd Kleppinger"
 license = "GPL-3.0"
 categories = ["Glitch", "Signal", "Temporal"]
 program_type = "processing"
-description = "HDMI-style databending: tears, strobes, held blocks, prism drag and keying under a stability master."
+description = "HDMI-style databending: small/large tears, strobes, frozen blocks or lines, prism drag and keying."
 hardware_compatibility = ["rev_b"]
 core = "yuv444_30b"
 url = "https://github.com/newbloom/videomancer-sdk"
@@ -23,7 +23,7 @@ name_label = "Stability"
 control_mode = "linear"
 display_min_value = 0
 display_max_value = 100
-initial_value = 700
+initial_value = 600
 display_float_digits = 0
 suffix_label = "%"
 
@@ -33,7 +33,7 @@ name_label = "Tear"
 control_mode = "linear"
 display_min_value = 0
 display_max_value = 100
-initial_value = 450
+initial_value = 300
 display_float_digits = 0
 suffix_label = "%"
 
@@ -43,7 +43,7 @@ name_label = "Strobe"
 control_mode = "linear"
 display_min_value = 0
 display_max_value = 100
-initial_value = 200
+initial_value = 150
 display_float_digits = 0
 suffix_label = "%"
 
@@ -53,7 +53,7 @@ name_label = "Hold"
 control_mode = "linear"
 display_min_value = 0
 display_max_value = 100
-initial_value = 250
+initial_value = 200
 display_float_digits = 0
 suffix_label = "%"
 
@@ -101,8 +101,8 @@ initial_value_label = "Feed"
 [[parameter]]
 parameter_id = "toggle_switch_11"
 name_label = "Variation"
-value_labels = ["1", "2"]
-initial_value_label = "1"
+value_labels = ["Blocks", "Lines"]
+initial_value_label = "Blocks"
 
 [[parameter]]
 parameter_id = "linear_potentiometer_12"
@@ -114,12 +114,6 @@ initial_value = 1023
 display_float_digits = 1
 suffix_label = "%"
 
-[[preset]]
-name = "Hint of Rip"
-rotary_potentiometer_1 = 250
-rotary_potentiometer_2 = 120
-rotary_potentiometer_3 = 80
-rotary_potentiometer_4 = 100
 
 [[preset]]
 name = "Tracking Tear"
@@ -157,11 +151,25 @@ rotary_potentiometer_6 = 300
 toggle_switch_8 = 1
 toggle_switch_9 = 1
 
+
 [[preset]]
-name = "Deep Rip"
-rotary_potentiometer_1 = 900
-rotary_potentiometer_2 = 700
-rotary_potentiometer_3 = 500
+name = "Big Tear"
+rotary_potentiometer_1 = 800
+rotary_potentiometer_2 = 900
+rotary_potentiometer_3 = 0
+rotary_potentiometer_4 = 0
+
+[[preset]]
+name = "Held Blocks"
+rotary_potentiometer_1 = 650
+rotary_potentiometer_2 = 0
+rotary_potentiometer_3 = 0
 rotary_potentiometer_4 = 550
-rotary_potentiometer_6 = 450
-toggle_switch_10 = 1
+
+[[preset]]
+name = "Held Lines"
+rotary_potentiometer_1 = 650
+rotary_potentiometer_2 = 0
+rotary_potentiometer_3 = 0
+rotary_potentiometer_4 = 550
+toggle_switch_11 = 1

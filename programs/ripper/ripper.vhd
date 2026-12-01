@@ -23,9 +23,9 @@
 -- Overview:
 --   A controllable HDMI / TMDS corruption emulation in the pixel domain.
 --   Inspired by the BPMC HDK-01, Teletect Rambend and Teletect Enhancer:
---   line tears, stalled read clocks (strobes), retained blocks, prism
---   (chroma/ luma address separation), posterized data corruption,
---   continuous chroma rotation, and a soft luma key.
+--   small and large line tears, stalled read clocks (strobes), frame-frozen
+--   blocks or lines, prism (chroma/luma address separation), posterized data
+--   corruption, continuous chroma rotation, and a soft luma key.
 --
 --   The engine is a single 512-sample ring store per channel group
 --   (Y and packed UV), written with live pixels and re-read at a bent
@@ -33,10 +33,10 @@
 --   line, address bends become vertical bands, held regions persist and
 --   repeat, and prism offsets drag chroma away from luma.
 --
---   Stability is the master control: every stochastic event (line offset,
---   strobe trigger, held-block density, posterize depth) is scaled by it.
---   At Stability = 0 the stochastic path is fully closed (damage = 0),
---   so the wet path equals the live signal; Color and Key remain manual,
+--   Stability is the master control: every stochastic event (tear depth,
+--   strobe trigger, hold density, posterize depth) is scaled by it.  At
+--   Stability = 0 the stochastic path is fully closed (damage = 0), so the
+--   wet path equals the live signal; Color and Key remain manual,
 --   deterministic controls.
 --
 -- Resources:
@@ -51,7 +51,7 @@
 --   1 clk  : address computation (write + bent read) + write data
 --   1 clk  : BRAM read latency
 --   4 clk  : interpolator_u live/bent damage crossfade
---   1 clk  : data corruption (posterize / U-V swap)
+--   1 clk  : data corruption (posterize)
 --   1 clk  : chroma rotation basis select
 --   1 clk  : chroma rotation fraction + clamp
 --   1 clk  : key alpha + aligned key data
@@ -62,17 +62,17 @@
 --   Total: 20 clocks (C_PROCESSING_DELAY_CLKS)
 --
 -- Parameters:
---   Pot 1  (registers_in(0))  : Stability  -- master stochastic depth
---   Pot 2  (registers_in(1))  : Tear       -- per-line address bend
+--   Pot 1  (registers_in(0))  : Stability  -- master depth / wet blend
+--   Pot 2  (registers_in(1))  : Tear       -- small jitter + large line jumps
 --   Pot 3  (registers_in(2))  : Strobe     -- read-address stalls
---   Pot 4  (registers_in(3))  : Hold       -- write-inhibited blocks
+--   Pot 4  (registers_in(3))  : Hold       -- frame-frozen blocks or lines
 --   Pot 5  (registers_in(4))  : Color      -- continuous chroma rotation
 --   Pot 6  (registers_in(5))  : Key        -- soft luma key threshold
 --   Tog 7  (registers_in(6)(0)) : Freeze   -- stop writing the store
 --   Tog 8  (registers_in(6)(1)) : Key BG   -- black / white
 --   Tog 9  (registers_in(6)(2)) : Prism    -- offset chroma read address
 --   Tog 10 (registers_in(6)(3)) : Memory   -- feed live / regenerate feedback
---   Tog 11 (registers_in(6)(4)) : Variation-- posterize / U-V swap family
+--   Tog 11 (registers_in(6)(4)) : Variation-- Hold mode: blocks / lines
 --   Fader  (registers_in(7))  : Mix        -- dry/wet crossfade
 --------------------------------------------------------------------------------
 library ieee;
@@ -134,6 +134,7 @@ architecture ripper of program_top is
     signal s_lfsr_fast   : std_logic_vector(15 downto 0);
     signal s_lfsr_line   : std_logic_vector(15 downto 0);
     signal s_hsync_fall  : std_logic := '0';
+    signal s_vsync_fall  : std_logic := '0';
     signal s_strobe_fire : std_logic;
 
     -- ========================================================================
@@ -142,6 +143,8 @@ architecture ripper of program_top is
     signal s_pix         : unsigned(C_BUF_DEPTH - 1 downto 0) := (others => '0');
     signal s_prev_avid   : std_logic := '0';
     signal s_prev_hsync_n: std_logic := '1';
+    signal s_prev_vsync_n: std_logic := '1';
+    signal s_line_cnt    : unsigned(9 downto 0) := (others => '0');
 
     -- ========================================================================
     -- Stage 0: input registers
@@ -169,10 +172,14 @@ architecture ripper of program_top is
 
     signal s_rd_addr    : unsigned(C_BUF_DEPTH - 1 downto 0) := (others => '0');
     signal s_uv_rd_addr : unsigned(C_BUF_DEPTH - 1 downto 0) := (others => '0');
-    signal s_line_off   : unsigned(C_BUF_DEPTH - 1 downto 0) := (others => '0');
+    signal s_line_off   : signed(10 downto 0) := (others => '0');
+    signal s_fine_off   : signed(5 downto 0) := (others => '0');
     signal s_prism_off  : unsigned(C_BUF_DEPTH - 1 downto 0) := (others => '0');
 
+    -- Hold: s_hold_mask accumulates one random bit per line; it is latched
+    -- into s_frame_hold at vsync so blocks/lines stay held for a whole frame.
     signal s_hold_mask  : std_logic_vector(31 downto 0) := (others => '0');
+    signal s_frame_hold : std_logic_vector(31 downto 0) := (others => '0');
     signal s_hold_cnt   : unsigned(4 downto 0) := (others => '0');
 
     signal s_mem_y      : std_logic_vector(9 downto 0) := (others => '0');
@@ -237,6 +244,22 @@ architecture ripper of program_top is
     signal s_dly_v     : t_data_delay := (others => (others => '0'));
 
     ------------------------------------------------------------------------
+    -- Scale a knob by the Stability master (knob x master / 512, saturated).
+    -- This gives each effect knob enough authority to be clearly visible
+    -- while Stability still fades everything to bypass at 0.
+    ------------------------------------------------------------------------
+    function scale_eff(knob, master : unsigned(9 downto 0)) return unsigned is
+        variable v : unsigned(19 downto 0);
+    begin
+        v := knob * master;
+        v := shift_right(v, 9);
+        if v > 1023 then
+            return to_unsigned(1023, 10);
+        end if;
+        return v(9 downto 0);
+    end function;
+
+    ------------------------------------------------------------------------
     -- Clamp a signed 13-bit value to 10-bit unsigned
     ------------------------------------------------------------------------
     function clamp_u10(v : signed(12 downto 0)) return unsigned is
@@ -269,30 +292,28 @@ begin
     s_mix_amount <= unsigned(registers_in(7));
 
     -- ========================================================================
-    -- Stability scaling: every stochastic depth is knob x stability / 1024
+    -- Stability scaling: every stochastic depth is knob x stability / 512,
+    -- so a knob can reach full magnitude at Stability = 100%.
     -- ========================================================================
     p_derive : process(clk)
     begin
         if rising_edge(clk) then
-            s_tear_eff     <= resize(shift_right(s_tear * s_stability, 10), 10);
-            s_strobe_eff   <= resize(shift_right(s_strobe * s_stability, 10), 10);
-            s_hold_eff     <= resize(shift_right(s_hold * s_stability, 10), 10);
+            s_tear_eff     <= scale_eff(s_tear, s_stability);
+            s_strobe_eff   <= scale_eff(s_strobe, s_stability);
+            s_hold_eff     <= scale_eff(s_hold, s_stability);
             s_corrupt_bits <= s_stability(9 downto 7);
         end if;
     end process;
 
-    -- Effective damage is the strongest active bend family.
-    p_damage : process(s_tear_eff, s_strobe_eff, s_hold_eff)
-        variable v : unsigned(9 downto 0);
+    -- Stability is also the overall live/bent crossfade.  The individual
+    -- knobs set how strong an artifact is when it does occur; Stability sets
+    -- how much of the bent path reaches the output.  With every knob at zero
+    -- the bent path reads its own address, so the result still equals live.
+    p_damage : process(clk)
     begin
-        v := s_tear_eff;
-        if s_strobe_eff > v then
-            v := s_strobe_eff;
+        if rising_edge(clk) then
+            s_damage <= s_stability;
         end if;
-        if s_hold_eff > v then
-            v := s_hold_eff;
-        end if;
-        s_damage <= v;
     end process;
 
     -- ========================================================================
@@ -319,12 +340,28 @@ begin
     -- Edge detection (HSYNC falling = start of a line)
     -- ========================================================================
     p_edges : process(clk)
+        variable v_hs : std_logic;
+        variable v_vs : std_logic;
     begin
         if rising_edge(clk) then
-            s_prev_hsync_n <= data_in.hsync_n;
-            s_hsync_fall <= '0';
+            v_hs := '0';
+            v_vs := '0';
             if data_in.hsync_n = '0' and s_prev_hsync_n = '1' then
-                s_hsync_fall <= '1';
+                v_hs := '1';
+            end if;
+            if data_in.vsync_n = '0' and s_prev_vsync_n = '1' then
+                v_vs := '1';
+            end if;
+
+            s_prev_hsync_n <= data_in.hsync_n;
+            s_prev_vsync_n <= data_in.vsync_n;
+            s_hsync_fall <= v_hs;
+            s_vsync_fall <= v_vs;
+
+            if v_vs = '1' then
+                s_line_cnt <= (others => '0');
+            elsif v_hs = '1' then
+                s_line_cnt <= s_line_cnt + 1;
             end if;
         end if;
     end process;
@@ -337,6 +374,11 @@ begin
         variable v_bit : std_logic;
     begin
         if rising_edge(clk) then
+            -- Freeze the accumulated random pattern for the coming frame, so
+            -- held blocks/lines persist instead of changing every line.
+            if s_vsync_fall = '1' then
+                s_frame_hold <= s_hold_mask;
+            end if;
             if s_hsync_fall = '1' then
                 if unsigned(s_lfsr_line(9 downto 0)) < s_hold_eff then
                     v_bit := '1';
@@ -387,14 +429,59 @@ begin
     --   Read:   addr = x +/- line offset, frozen by strobe hold counter
     -- ========================================================================
     p_addr : process(clk)
-        variable v_off : signed(19 downto 0);
-        variable v_rd  : unsigned(C_BUF_DEPTH - 1 downto 0);
+        variable v_small  : signed(10 downto 0);
+        variable v_big    : signed(10 downto 0);
+        variable v_mag    : unsigned(8 downto 0);
+        variable v_fine   : signed(11 downto 0);
+        variable v_addr   : signed(11 downto 0);
+        variable v_rd     : unsigned(C_BUF_DEPTH - 1 downto 0);
+        variable v_held   : std_logic;
     begin
         if rising_edge(clk) then
-            -- Per-line tear offset: centred LFSR value scaled by Tear x Stability
-            v_off := (signed('0' & s_lfsr_line(8 downto 0)) - 256)
-                     * signed('0' & s_tear_eff(9 downto 1));
-            s_line_off <= unsigned(v_off(18 downto 10));
+            -- ----------------------------------------------------------------
+            -- Small tear: centred LFSR jitter, up to ~1/8 of the store.
+            -- ----------------------------------------------------------------
+            v_small := resize(shift_right(
+                (signed('0' & s_lfsr_line(8 downto 0)) - 256)
+                * signed('0' & s_tear_eff(9 downto 2)), 10), 11);
+
+            -- ----------------------------------------------------------------
+            -- Large tear: on a fraction of lines, add a 1/8..1/2 store jump.
+            -- ----------------------------------------------------------------
+            v_mag := to_unsigned(48, 9) + resize(s_tear_eff(9 downto 2), 9);
+            if v_mag > 256 then
+                v_mag := to_unsigned(256, 9);
+            end if;
+            if unsigned(s_lfsr_line(9 downto 0)) <
+               resize(s_tear_eff(9 downto 2), 10) then
+                if s_lfsr_line(15) = '1' then
+                    v_big := resize(signed('0' & v_mag), 11);
+                else
+                    v_big := -resize(signed('0' & v_mag), 11);
+                end if;
+            else
+                v_big := (others => '0');
+            end if;
+            s_line_off <= v_small + v_big;
+
+            -- ----------------------------------------------------------------
+            -- Fine tear: a new small offset every 32 pixels inside the line.
+            -- ----------------------------------------------------------------
+            if s_x0(4 downto 0) = "00000" then
+                v_fine := (signed('0' & s_lfsr_fast(4 downto 0)) - 16)
+                          * signed('0' & s_tear_eff(9 downto 5));
+                s_fine_off <= resize(shift_right(v_fine, 4), 6);
+            end if;
+
+            -- ----------------------------------------------------------------
+            -- Hold: a block (or the whole line) is not written and is read
+            -- back at its own address, so frozen content stays in place.
+            -- ----------------------------------------------------------------
+            if s_variation = '0' then
+                v_held := s_frame_hold(to_integer(s_x0(8 downto 4)));
+            else
+                v_held := s_frame_hold(to_integer(s_line_cnt(4 downto 0)));
+            end if;
 
             -- Write side.  In Regen mode the store is rewritten from its own
             -- bent read, so the frame content recirculates and slowly smears
@@ -418,18 +505,20 @@ begin
                 s_wr_u <= s_u0;
                 s_wr_v <= s_v0;
             end if;
-            s_wr_en   <= s_avid0 and (not s_freeze)
-                         and (not s_hold_mask(to_integer(s_x0(8 downto 4))));
+            s_wr_en   <= s_avid0 and (not s_freeze) and (not v_held);
 
             -- Read side
             if s_hold_cnt /= 0 then
                 s_hold_cnt <= s_hold_cnt - 1;
                 v_rd := s_rd_addr;              -- stall: repeat current sample
             else
-                if s_lfsr_line(15) = '1' then
-                    v_rd := s_x0 + s_line_off;  -- mirror bend
+                if v_held = '1' then
+                    v_rd := s_x0;               -- frozen: read in place
                 else
-                    v_rd := s_x0 - s_line_off;  -- positive tear
+                    v_addr := resize(signed('0' & s_x0), 12)
+                              + resize(s_line_off, 12)
+                              + resize(s_fine_off, 12);
+                    v_rd := unsigned(v_addr(C_BUF_DEPTH - 1 downto 0));
                 end if;
                 s_rd_addr <= v_rd;
                 if s_strobe_fire = '1' then
@@ -437,7 +526,7 @@ begin
                 end if;
             end if;
 
-            if s_prism = '1' then
+            if s_prism = '1' and v_held = '0' then
                 s_uv_rd_addr <= v_rd - s_prism_off;
             else
                 s_uv_rd_addr <= v_rd;
@@ -503,7 +592,7 @@ begin
                  t => s_damage(9 downto 2), result => s_dmg_v, valid => open);
 
     -- ========================================================================
-    -- Data corruption: posterize by Stability MSBs; Variation 2 swaps U/V.
+    -- Data corruption: posterize by Stability MSBs.
     -- ========================================================================
     p_corrupt : process(clk)
         variable v_mask : unsigned(9 downto 0);
@@ -512,13 +601,8 @@ begin
             v_mask := not (shift_left(to_unsigned(1, 10),
                                        to_integer(s_corrupt_bits)) - 1);
             s_corr_y <= std_logic_vector(s_dmg_y and v_mask);
-            if s_variation = '0' then
-                s_corr_u <= std_logic_vector(s_dmg_u and v_mask);
-                s_corr_v <= std_logic_vector(s_dmg_v and v_mask);
-            else
-                s_corr_u <= std_logic_vector(s_dmg_v and v_mask);
-                s_corr_v <= std_logic_vector(s_dmg_u and v_mask);
-            end if;
+            s_corr_u <= std_logic_vector(s_dmg_u and v_mask);
+            s_corr_v <= std_logic_vector(s_dmg_v and v_mask);
         end if;
     end process;
 
