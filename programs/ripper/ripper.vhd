@@ -31,8 +31,8 @@
 --   gate switches whole 16-pixel cells between live and bent video, which
 --   reads as digital dropouts rather than a smooth ghost.  A 32 x 32 tile
 --   map shifts, freezes or recolours 32 px x 32 line macroblocks.  Data
---   modes are stepped across the knob: fine snow, whole-cell inversion,
---   hard posterize, or coherent lane swap.  Freeze mode outputs a coarse
+--   modes are stepped across the knob: fine snow, chroma kill, hard
+--   posterize, or coherent lane swap.  Freeze mode outputs a coarse
 --   frame snapshot instead of the live path, like a frame-sync freeze on an
 --   analog mixer.  Roll bursts add a moving horizontal offset.
 --
@@ -64,7 +64,7 @@
 -- Parameters:
 --   Pot 1  (registers_in(0))  : Stability  -- burst rate + depth
 --   Pot 2  (registers_in(1))  : Tear       -- segment jitter + large jumps
---   Pot 3  (registers_in(2))  : Data       -- noise/invert/posterize/lane
+--   Pot 3  (registers_in(2))  : Data       -- noise/chroma-kill/posterize/lane
 --   Pot 4  (registers_in(3))  : Blocks     -- shift/freeze/recolour/mixed
 --   Pot 5  (registers_in(4))  : Color      -- 8-step chroma rotation
 --   Pot 6  (registers_in(5))  : Key        -- soft luma key threshold
@@ -220,9 +220,9 @@ architecture ripper of program_top is
     -- ========================================================================
     -- Channel / data-line corruption
     --   Data knob mode = bits 9:8, density = bits 7:0:
-    --   00 noise / 01 invert lines / 10 posterize / 11 lane swap
+    --   00 noise / 01 chroma kill / 10 posterize / 11 lane swap
     -- ========================================================================
-    signal s_inv_row    : std_logic_vector(3 downto 0) := (others => '0');
+    signal s_ckill_row    : std_logic_vector(3 downto 0) := (others => '0');
     signal s_lane_row   : std_logic_vector(3 downto 0) := (others => '0');
     signal s_lane_modes : std_logic_vector(7 downto 0) := (others => '0');
     signal s_noise_hit : std_logic := '0';
@@ -888,7 +888,7 @@ begin
     -- ========================================================================
     -- Data-line corruption.
     --   Mode 00: fine 2-pixel snow.
-    --   Mode 01: whole-line channel inversion.
+    --   Mode 01: chroma kill in 128x16 cells.
     --   Mode 10: 16-pixel posterize blocks.
     --   Mode 11: whole-line lane swap.
     -- ========================================================================
@@ -908,21 +908,21 @@ begin
                 v_amt := s_data_eff;
             end if;
 
-            -- Inversion / lane cells: four 128-pixel columns, re-decided at
-            -- the start of every 16-line band.
+            -- Chroma-kill / lane cells: four 128-pixel columns, re-decided
+            -- at the start of every 16-line band.
             if s_hsync_fall = '1' and s_line_cnt(3 downto 0) = "0000" then
                 if s_burst_active = '1' and s_data(9 downto 8) = "01" then
-                    s_inv_row(0) <= '1' when unsigned(s_lfsr_fast(9 downto 0))
+                    s_ckill_row(0) <= '1' when unsigned(s_lfsr_fast(9 downto 0))
                                     < v_amt else '0';
-                    s_inv_row(1) <= '1' when unsigned(s_lfsr_fast(13 downto 4))
+                    s_ckill_row(1) <= '1' when unsigned(s_lfsr_fast(13 downto 4))
                                     < v_amt else '0';
-                    s_inv_row(2) <= '1' when unsigned(s_lfsr_fast(15 downto 6))
+                    s_ckill_row(2) <= '1' when unsigned(s_lfsr_fast(15 downto 6))
                                     < v_amt else '0';
-                    s_inv_row(3) <= '1' when
+                    s_ckill_row(3) <= '1' when
                         (unsigned(s_lfsr_fast(9 downto 0))
                          xor unsigned(s_lfsr_fast(15 downto 6))) < v_amt else '0';
                 else
-                    s_inv_row <= "0000";
+                    s_ckill_row <= "0000";
                 end if;
 
                 if s_burst_active = '1' and s_data(9 downto 8) = "11" then
@@ -989,10 +989,11 @@ begin
                             v_v := s_noise_v;
                         end if;
                     when "01" =>
-                        if s_inv_row(v_idx) = '1' then
-                            v_y := not v_y;
-                            v_u := not v_u;
-                            v_v := not v_v;
+                        -- Chroma kill: keep luma and detail, drop both
+                        -- chroma axes in the hit cells.
+                        if s_ckill_row(v_idx) = '1' then
+                            v_u := to_unsigned(512, 10);
+                            v_v := to_unsigned(512, 10);
                         end if;
                     when "10" =>
                         if s_post_hit = '1' then

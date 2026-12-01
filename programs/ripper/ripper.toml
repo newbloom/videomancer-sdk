@@ -143,10 +143,10 @@ rotary_potentiometer_3 = 968
 rotary_potentiometer_4 = 0
 
 [[preset]]
-name = "Negative"
+name = "Chroma Kill"
 rotary_potentiometer_1 = 700
 rotary_potentiometer_2 = 0
-rotary_potentiometer_3 = 456
+rotary_potentiometer_3 = 356
 rotary_potentiometer_4 = 0
 
 [[preset]]
