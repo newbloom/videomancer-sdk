@@ -1,0 +1,167 @@
+# Copyright (C) 2026 Todd Kleppinger
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Ripper Program Configuration
+
+[program]
+program_id = "com.newbloom.ripper"
+program_name = "Ripper"
+program_version = "1.0.0"
+abi_version = ">=1.0,<2.0"
+author = "Todd Kleppinger"
+license = "GPL-3.0"
+categories = ["Glitch", "Signal", "Temporal"]
+program_type = "processing"
+description = "HDMI-style databending: tears, strobes, held blocks, prism drag and keying under a stability master."
+hardware_compatibility = ["rev_b"]
+core = "yuv444_30b"
+url = "https://github.com/newbloom/videomancer-sdk"
+
+[[parameter]]
+parameter_id = "rotary_potentiometer_1"
+name_label = "Stability"
+control_mode = "linear"
+display_min_value = 0
+display_max_value = 100
+initial_value = 640
+display_float_digits = 0
+suffix_label = "%"
+
+[[parameter]]
+parameter_id = "rotary_potentiometer_2"
+name_label = "Tear"
+control_mode = "linear"
+display_min_value = 0
+display_max_value = 100
+initial_value = 300
+display_float_digits = 0
+suffix_label = "%"
+
+[[parameter]]
+parameter_id = "rotary_potentiometer_3"
+name_label = "Strobe"
+control_mode = "linear"
+display_min_value = 0
+display_max_value = 100
+initial_value = 150
+display_float_digits = 0
+suffix_label = "%"
+
+[[parameter]]
+parameter_id = "rotary_potentiometer_4"
+name_label = "Hold"
+control_mode = "linear"
+display_min_value = 0
+display_max_value = 100
+initial_value = 250
+display_float_digits = 0
+suffix_label = "%"
+
+[[parameter]]
+parameter_id = "rotary_potentiometer_5"
+name_label = "Color"
+control_mode = "polar_degs_360"
+initial_value = 0
+suffix_label = "°"
+
+[[parameter]]
+parameter_id = "rotary_potentiometer_6"
+name_label = "Key"
+control_mode = "linear"
+display_min_value = 0
+display_max_value = 100
+initial_value = 0
+display_float_digits = 0
+suffix_label = "%"
+
+[[parameter]]
+parameter_id = "toggle_switch_7"
+name_label = "Freeze"
+value_labels = ["Run", "Freeze"]
+initial_value_label = "Run"
+
+[[parameter]]
+parameter_id = "toggle_switch_8"
+name_label = "Key BG"
+value_labels = ["Black", "White"]
+initial_value_label = "Black"
+
+[[parameter]]
+parameter_id = "toggle_switch_9"
+name_label = "Prism"
+value_labels = ["Off", "On"]
+initial_value_label = "Off"
+
+[[parameter]]
+parameter_id = "toggle_switch_10"
+name_label = "Memory"
+value_labels = ["Feed", "Regen"]
+initial_value_label = "Feed"
+
+[[parameter]]
+parameter_id = "toggle_switch_11"
+name_label = "Variation"
+value_labels = ["1", "2"]
+initial_value_label = "1"
+
+[[parameter]]
+parameter_id = "linear_potentiometer_12"
+name_label = "Mix"
+control_mode = "linear"
+display_min_value = 0
+display_max_value = 100
+initial_value = 1023
+display_float_digits = 1
+suffix_label = "%"
+
+[[preset]]
+name = "Hint of Rip"
+rotary_potentiometer_1 = 250
+rotary_potentiometer_2 = 120
+rotary_potentiometer_3 = 80
+rotary_potentiometer_4 = 100
+
+[[preset]]
+name = "Tracking Tear"
+rotary_potentiometer_1 = 550
+rotary_potentiometer_2 = 450
+rotary_potentiometer_3 = 0
+rotary_potentiometer_4 = 80
+
+[[preset]]
+name = "Prism Drag"
+rotary_potentiometer_1 = 600
+rotary_potentiometer_2 = 60
+rotary_potentiometer_3 = 120
+rotary_potentiometer_5 = 620
+toggle_switch_9 = 1
+
+[[preset]]
+name = "Block Rot"
+rotary_potentiometer_1 = 400
+rotary_potentiometer_2 = 200
+rotary_potentiometer_4 = 480
+toggle_switch_10 = 1
+
+[[preset]]
+name = "Strobe Field"
+rotary_potentiometer_1 = 700
+rotary_potentiometer_2 = 40
+rotary_potentiometer_3 = 600
+
+[[preset]]
+name = "Channel Bleed"
+rotary_potentiometer_1 = 650
+rotary_potentiometer_5 = 700
+rotary_potentiometer_6 = 300
+toggle_switch_8 = 1
+toggle_switch_9 = 1
+
+[[preset]]
+name = "Deep Rip"
+rotary_potentiometer_1 = 900
+rotary_potentiometer_2 = 700
+rotary_potentiometer_3 = 500
+rotary_potentiometer_4 = 550
+rotary_potentiometer_6 = 450
+toggle_switch_10 = 1
