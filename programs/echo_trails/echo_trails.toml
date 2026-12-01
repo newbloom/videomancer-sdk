@@ -1,0 +1,112 @@
+# Copyright (C) 2025 LZX Industries LLC
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Echo Trails Program Configuration
+
+[program]
+program_id = "com.lzxindustries.echo_trails"
+program_name = "Frame Echo"
+program_version = "1.0.0"
+abi_version = ">=1.0,<2.0"
+author = "LZX Industries"
+license = "GPL-3.0"
+categories = ["Temporal"]
+program_type = "processing"
+description = "Single-frame transformed echo with optional black or white background key."
+hardware_compatibility = ["rev_b"]
+core = "yuv444_30b"
+supported_timings = ["ntsc", "pal", "480p", "576p"]
+url = "https://github.com/lzxindustries/videomancer-sdk"
+
+[[parameter]]
+parameter_id = "rotary_potentiometer_1"
+name_label = "Key Range"
+control_mode = "steps_32"
+display_min_value = 0
+display_max_value = 25
+initial_value = 128
+display_float_digits = 1
+
+[[parameter]]
+parameter_id = "rotary_potentiometer_2"
+name_label = "Position X"
+control_mode = "linear"
+display_min_value = -24
+display_max_value = 24
+initial_value = 512
+
+[[parameter]]
+parameter_id = "rotary_potentiometer_3"
+name_label = "Position Y"
+control_mode = "linear"
+display_min_value = -16
+display_max_value = 16
+initial_value = 512
+
+[[parameter]]
+parameter_id = "rotary_potentiometer_4"
+name_label = "Zoom"
+control_mode = "linear"
+display_min_value = 50
+display_max_value = 150
+initial_value = 512
+display_float_digits = 1
+suffix_label = "%"
+
+[[parameter]]
+parameter_id = "rotary_potentiometer_5"
+name_label = "Rotation"
+control_mode = "polar_degs_360"
+initial_value = 0
+display_float_digits = 1
+suffix_label = "°"
+
+[[parameter]]
+parameter_id = "rotary_potentiometer_6"
+name_label = "Hue Shift"
+control_mode = "polar_degs_360"
+initial_value = 0
+display_float_digits = 1
+suffix_label = "°"
+
+[[parameter]]
+parameter_id = "toggle_switch_7"
+name_label = "Freeze"
+value_labels = ["Live", "Freeze"]
+initial_value_label = "Live"
+
+[[parameter]]
+parameter_id = "toggle_switch_8"
+name_label = "Key"
+value_labels = ["Off", "On"]
+initial_value_label = "Off"
+
+[[parameter]]
+parameter_id = "toggle_switch_9"
+name_label = "Key Color"
+value_labels = ["Black", "White"]
+initial_value_label = "Black"
+
+[[parameter]]
+parameter_id = "toggle_switch_10"
+name_label = "Echo Boost"
+value_labels = ["100%", "110%"]
+initial_value_label = "100%"
+
+[[parameter]]
+parameter_id = "linear_potentiometer_12"
+name_label = "Echo Mix"
+control_mode = "linear"
+display_min_value = 0
+display_max_value = 100
+initial_value = 768
+display_float_digits = 1
+suffix_label = "%"
+
+[[preset]]
+name = "Centered Echo"
+rotary_potentiometer_2 = 512
+rotary_potentiometer_3 = 512
+rotary_potentiometer_4 = 512
+rotary_potentiometer_5 = 0
+rotary_potentiometer_6 = 0
