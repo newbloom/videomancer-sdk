@@ -75,6 +75,10 @@ architecture corrupter of program_top is
     -- Total program_top latency.  Must equal the real data latency and be
     -- divisible by 4 for YUV422 chroma / Sync Out phase alignment.
     constant C_PROCESSING_DELAY_CLKS : integer := 8;
+    -- Sync/avid read one stage before the end of the chain: the output
+    -- register itself supplies the final stage, so this keeps sync and data
+    -- co-timed (the pattern used by the SDK example programs).
+    constant C_SYNC_TAP            : integer := C_PROCESSING_DELAY_CLKS - 2;
     -- Zero-based delay-chain tap used as the dry input of the mix.  dly(0)
     -- enters at clock 1, so the pixel seen at stage 3 is at index 2.
     constant C_MIX_DRY_TAP          : integer := 2;
@@ -401,7 +405,7 @@ begin
     p_output : process(clk)
     begin
         if rising_edge(clk) then
-            if s_dly_avid(C_PROCESSING_DELAY_CLKS - 1) = '1' then
+            if s_dly_avid(C_SYNC_TAP) = '1' then
                 data_out.y <= std_logic_vector(s_mix_y);
                 data_out.u <= std_logic_vector(s_mix_u);
                 data_out.v <= std_logic_vector(s_mix_v);
@@ -411,10 +415,10 @@ begin
                 data_out.v <= std_logic_vector(C_MID);
             end if;
 
-            data_out.avid    <= s_dly_avid(C_PROCESSING_DELAY_CLKS - 1);
-            data_out.hsync_n <= s_dly_hsync(C_PROCESSING_DELAY_CLKS - 1);
-            data_out.vsync_n <= s_dly_vsync(C_PROCESSING_DELAY_CLKS - 1);
-            data_out.field_n <= s_dly_field(C_PROCESSING_DELAY_CLKS - 1);
+            data_out.avid    <= s_dly_avid(C_SYNC_TAP);
+            data_out.hsync_n <= s_dly_hsync(C_SYNC_TAP);
+            data_out.vsync_n <= s_dly_vsync(C_SYNC_TAP);
+            data_out.field_n <= s_dly_field(C_SYNC_TAP);
         end if;
     end process;
 
